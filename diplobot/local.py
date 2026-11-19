@@ -8,6 +8,7 @@ one command.
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import subprocess
@@ -15,7 +16,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-HELPER_PHP = Path(__file__).resolve().parent.parent / "tools" / "wd_local.php"
+TOOLS = Path(__file__).resolve().parent.parent / "tools"
+HELPER_PHP = TOOLS / "wd_local.php"
+INIT_PHP = TOOLS / "wd_init.php"
 
 
 @dataclass
@@ -25,15 +28,20 @@ class LocalStack:
     db_user: str = "webdiplomacy"
     db_password: str = "mypassword123"
     db_name: str = "webdiplomacy"
+    # Set to reach the database over the network with a local mysql client instead of `docker exec` (what the
+    # bots container in compose.yml does: db_host="mariadb")
+    db_host: str | None = None
 
     # ---------------------------------------------------------------- SQL
     def sql(self, query: str) -> list[list[str]]:
-        """Run SQL in the database container; returns rows of tab-separated columns."""
-        proc = subprocess.run(
-            ["docker", "exec", "-i", self.db_container, "mysql", f"-u{self.db_user}", f"-p{self.db_password}",
-             self.db_name, "-N", "-B"],
-            input=query, capture_output=True, text=True, timeout=60,
-        )
+        """Run SQL in the database; returns rows of tab-separated columns."""
+        client = ["mysql", f"-u{self.db_user}", self.db_name, "-N", "-B"]
+        if self.db_host:
+            cmd = client + [f"-h{self.db_host}"]
+        else:
+            cmd = ["docker", "exec", "-i", "-e", "MYSQL_PWD", self.db_container] + client
+        proc = subprocess.run(cmd, input=query, capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "MYSQL_PWD": self.db_password})
         if proc.returncode != 0:
             raise RuntimeError(f"SQL failed: {proc.stderr.strip()}")
         return [line.split("\t") for line in proc.stdout.splitlines() if line]
@@ -49,6 +57,20 @@ class LocalStack:
         make_admin() for that instead.
         """
         self.sql("UPDATE wD_Misc SET value = UNIX_TIMESTAMP() WHERE Name = 'LastProcessTime';")
+
+    def init_site(self, player: tuple[str, str] | None = None) -> str:
+        """Run tools/wd_init.php in the php-fpm container: enable processing, fill wD_VariantInfo and, if given,
+        create a (username, password) account to log on with. Returns its output."""
+        args = {"waitSeconds": 600}
+        if player:
+            args["player"] = {"name": player[0], "password": player[1]}
+        proc = subprocess.run(
+            ["docker", "exec", "-i", "-w", "/application", self.php_container, "php", "--", json.dumps(args)],
+            input=INIT_PHP.read_text(), capture_output=True, text=True, timeout=660,
+        )
+        if proc.returncode != 0 or "OK" not in proc.stdout.splitlines():
+            raise RuntimeError(f"wd_init.php failed: {proc.stdout.strip()[-800:]} {proc.stderr.strip()[-800:]}")
+        return proc.stdout
 
     def make_admin(self, username: str) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_ .-]{1,30}", username):

@@ -50,36 +50,59 @@ remembers who betrayed it.
   ollama/ollama` then `docker exec ollama ollama pull qwen2.5:7b`. `qwen2.5:3b` is about twice as fast on a CPU
   with somewhat clumsier prose. Any OpenAI-compatible endpoint works; set `[llm] base_url` and `model`.
 
-## Quick start with a local webDiplomacy docker stack
+## Quick start: everything in docker
+
+With a checkout of webDiplomacy beside this one (`git clone https://github.com/kestasjk/webDiplomacy ../webDiplomacy`;
+set `WEBDIP_DIR` in `.env` if it lives elsewhere):
 
 ```bash
-# 1. Start webDiplomacy (in its checkout) and wait for READY in gamemaster-entrypoint.txt
-cd ~/webDiplomacy && docker compose --profile core up -d
-
-# 2. Set up diplobot
-cd ~/diplomacy-agent
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m diplobot local setup --bots 6        # bot accounts dipgpt1..6 + API keys -> config.toml
-
-# 3. Run the bots (leave this running)
-.venv/bin/python -m diplobot run
+docker compose up
 ```
 
-`local setup` creates bot accounts with API keys in the dev database, lets the gamemaster process games (a fresh
-install refuses to until an admin clicks "Continue processing now"), and writes `config.toml`. It is safe to run
-again; existing accounts and keys are reused.
+That starts webDiplomacy (its own `docker-compose.yml`, included as it is), builds its game board, starts Ollama and
+downloads the model, creates the `dipgpt*` bot accounts and an account for you, writes `config.toml`, starts the bots
+and finally prints:
 
-Then play against them:
+```
+  webDiplomacy is up:  http://localhost:43000
+  Log on as  player / diplomacy, or just open
+    http://localhost:43000/botgamecreate.php?loginuser=player&loginpass=diplomacy
+```
 
-1. Register on http://localhost:43000/register.php. With the stock dev config, the links at the top of
-   webDiplomacy's `docker-compose.yml` register accounts without needing mail.
-2. Make yourself admin if you like: `.venv/bin/python -m diplobot local make-admin <your username>`.
-3. **Either** go to http://localhost:43000/botgamecreate.php, pick Classic, tick full press and create the game:
-   webDiplomacy seats the `dipgpt*` bot accounts automatically.
-   **Or** have diplobot create it: `.venv/bin/python -m diplobot local create-game --bots 6 --human <you>
-   --phase-minutes 1440`.
-4. Open the board, write to the bots in the press panel, and enter your orders. In bot games the turn processes
-   as soon as everyone is ready; the bots mark themselves ready after `negotiation_seconds` (or near the deadline).
+On "Create a new game against bots", name the game, pick Classic and **your country**, leave "Full-press" selected
+and press Create: the other six countries are diplobot bots. Write to them in the board's press panel and enter your
+orders; a turn moves on as soon as everyone is ready (bots ready up after `negotiation_seconds`).
+
+The first run takes a while (the database install, the board build and a few GB of model); after that it's up in
+seconds. `docker compose up -d` runs it in the background; `docker compose logs ready` shows the URL again and
+`docker compose logs -f bots` follows the bots.
+
+**Stop it with `docker compose stop`, not `down`.** webDiplomacy's database lives inside its container, so removing
+the containers throws away every game and account.
+
+Settings, in `.env` or the environment: `PLAYER_NAME` / `PLAYER_PASSWORD`, `DIPLOBOT_LLM_MODEL` (`qwen2.5:7b`;
+`qwen2.5:3b` is about twice as fast on a CPU), `BOTS`, `WEBDIP_DIR`. What each service does is described at the top
+of `compose.yml`. The bots play every active game their accounts are in, so old games they're still in share the
+model's time with yours.
+
+Why the extra services: a fresh install refuses to process games until an admin clicks "Continue processing now",
+leaves the variant info empty (so `botgamecreate.php` refuses every country but Random), and only offers full press
+to users holding a place in the bot game queue. `init` (`tools/wd_init.php`) and `queue` take care of those.
+
+### Without docker for the bots
+
+```bash
+cd ../webDiplomacy && docker compose --profile core up -d     # wait for READY in gamemaster-entrypoint.txt
+cd -
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m diplobot local setup --bots 6            # bot accounts + API keys -> config.toml
+.venv/bin/python -m diplobot local player me --password secret   # an account to log on with
+.venv/bin/python -m diplobot run                             # leave this running
+```
+
+Then log on at http://localhost:43000 and create the game on http://localhost:43000/botgamecreate.php (full press
+needs a place in the bot game queue: follow the page's "join the queue" link), or have diplobot create it:
+`.venv/bin/python -m diplobot local create-game --bots 6 --human me --phase-minutes 1440`.
 
 To watch bots play each other: `local setup --bots 7`, then `local create-game --bots 7 --phase-minutes 60`.
 
@@ -97,7 +120,8 @@ every active game its accounts are members of. Bot accounts can join open games 
 | `run [--once] [--game N] [--no-llm]` | Play: poll the server and act for every configured account |
 | `check --game N` | Submit every generated order in game N and verify the server accepts each one (overwrites the bots' saved orders for that phase) |
 | `say --game N --to France "message" [--wait 120]` | Send a message as the `[tester]` account and wait for the reply |
-| `local setup [--bots 6] [--tester NAME]` | Create bot accounts and API keys on the docker stack, write `config.toml` |
+| `local setup [--bots 6] [--tester NAME] [--model M]` | Create bot accounts and API keys on the docker stack, write `config.toml` |
+| `local player NAME --password PW` | Create an account to log on to the site with (an admin) |
 | `local create-game [--bots 7] [--human NAME] [--with-tester] [--phase-minutes N]` | Create and start a game |
 | `local make-admin NAME` | Make a registered user an admin |
 | `local unpause` | Re-enable game processing after the stack has been down for a while |
@@ -132,7 +156,8 @@ What has been checked against a local webDiplomacy docker stack (2026-11-19):
 On a CPU without a GPU, `qwen2.5:3b` takes roughly 5 to 15 seconds per message handled and `qwen2.5:7b` roughly
 10 to 30; the 7B writes noticeably better and follows its instructions more closely.
 
-`tools/wd_local.php` is the PHP helper `local create-game` pipes into the php-fpm container; it is never served.
+`tools/wd_local.php` is the PHP helper `local create-game` pipes into the php-fpm container, and `tools/wd_init.php`
+the one compose's `init` service and `local setup` / `local player` run; neither is ever served.
 
 Known limits: Classic map only is tested (the code reads any variant's `variant.json`, but webDiplomacy restricts
 API bots to variants 1, 15 and 23); the planner doesn't search ahead; supports for other powers' convoyed moves

@@ -1,0 +1,162 @@
+# The whole local stack: webDiplomacy, a language model and the diplobot bots.
+#
+#   docker compose up            then open the URL the "ready" service prints
+#   docker compose stop          stop it all (NOT `down`: see below)
+#   docker compose logs -f bots  watch the bots negotiate
+#
+# webDiplomacy comes from its own checkout, ../webDiplomacy by default (set WEBDIP_DIR in .env to move it). Its
+# docker-compose.yml is included as it is, under its own project name, so this drives the same containers that
+# `docker compose --profile core up` in that checkout does. Its database lives inside the webdiplomacy-db
+# container with no volume behind it, so `docker compose down` (which removes containers) throws away every
+# game and account; stop/start keep them.
+#
+# On top of webDiplomacy this adds, in order of startup:
+#   board       builds webDiplomacy's game board into its game/ (first run only, about a minute)
+#   init        waits for webDiplomacy's install, re-enables game processing, fills in the variant info that
+#               "choose your country" needs, and creates your account (tools/wd_init.php)
+#   ollama      the language model server; ollama-pull downloads the model on the first run (a few GB)
+#   bots        creates the dipgpt* bot accounts, writes config.toml and plays every game they're in
+#   queue       keeps full press available on "Create a new game against bots" for every account
+#   ready       prints the URL and your log-on, then exits
+#
+# Settings, from the environment or .env: PLAYER_NAME / PLAYER_PASSWORD (player / diplomacy),
+# DIPLOBOT_LLM_MODEL (qwen2.5:7b; qwen2.5:3b is about twice as fast on a CPU), BOTS (6), WEBDIP_DIR.
+name: webdiplomacy
+
+include:
+  # as it is: a changed service gets recreated, and php-fpm recreated under a running nginx means 502s
+  - path: ${WEBDIP_DIR:-../webDiplomacy}/docker-compose.yml
+
+x-webdip-dir: &webdip "${WEBDIP_DIR:-../webDiplomacy}:/application"
+
+services:
+  board:
+    image: "node:20-alpine"
+    user: "${DOCKER_UID:-1000}:${DOCKER_GID:-1000}"
+    environment:
+      - HOME=/tmp
+    working_dir: /application/game-src
+    volumes: [*webdip]
+    command:
+      - sh
+      - -c
+      - |
+        if [ -f ../game/index.html ]; then echo "Game board already built"; exit 0; fi
+        echo "Building the game board (first run only)"
+        npm ci --no-audit --no-fund --loglevel=error && npm run build
+
+  init:
+    build: ${WEBDIP_DIR:-../webDiplomacy}/phpdocker/php-fpm
+    working_dir: /application
+    volumes:
+      - *webdip
+      - "./tools:/diplobot-tools:ro"
+    environment:
+      PLAYER_NAME: "${PLAYER_NAME:-player}"
+      PLAYER_PASSWORD: "${PLAYER_PASSWORD:-diplomacy}"
+    command: ["php", "/diplobot-tools/wd_init.php"]
+    depends_on: [mariadb, php-fpm]
+
+  ollama:
+    image: "ollama/ollama"
+    restart: unless-stopped
+    attach: false   # very chatty; docker compose logs ollama
+    volumes:
+      - "ollama:/root/.ollama"
+
+  ollama-pull:
+    image: "ollama/ollama"
+    environment:
+      OLLAMA_HOST: "http://ollama:11434"
+      MODEL: "${DIPLOBOT_LLM_MODEL:-qwen2.5:7b}"
+    entrypoint:
+      - sh
+      - -c
+      - |
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        if ollama list | awk 'NR > 1 {print $$1}' | grep -qx "$$MODEL"; then echo "Model $$MODEL is here"; exit 0; fi
+        echo "Downloading $$MODEL (first run only)"
+        ollama pull "$$MODEL"
+    depends_on: [ollama]
+
+  bots:
+    build: .
+    image: diplobot-bots
+    restart: unless-stopped
+    user: "${DOCKER_UID:-1000}:${DOCKER_GID:-1000}"
+    volumes:
+      - "./:/app"
+    environment:
+      DIPLOBOT_SERVER_URL: "http://webserver"
+      DIPLOBOT_LLM_URL: "http://ollama:11434/v1"
+    command:
+      - sh
+      - -c
+      - >
+        python -m diplobot local setup --db-host mariadb --bots "${BOTS:-6}"
+        --model "${DIPLOBOT_LLM_MODEL:-qwen2.5:7b}" | head -1 &&
+        exec python -m diplobot run -c config.toml
+    depends_on:
+      init: {condition: service_completed_successfully}
+      ollama-pull: {condition: service_completed_successfully}
+      webserver: {condition: service_started}
+
+  # botgamecreate.php only offers full press to a user holding a notified place in the bot game queue, which the
+  # live site rations. Locally there is nothing to ration, so this keeps one waiting for every (non-bot) account.
+  queue:
+    image: "mariadb:10.6"
+    restart: unless-stopped
+    environment:
+      MYSQL_PWD: "mypassword123"
+    entrypoint:
+      - sh
+      - -c
+      - |
+        while true; do
+          mysql -h mariadb -u webdiplomacy webdiplomacy -e "
+            UPDATE wD_BotGameQueue SET notifiedTime = UNIX_TIMESTAMP()
+              WHERE notifiedTime IS NULL AND startedTime IS NULL AND finishedTime IS NULL;
+            INSERT INTO wD_BotGameQueue (userID, queuedTime, notifiedTime)
+              SELECT u.id, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() FROM wD_Users u
+              WHERE FIND_IN_SET('User', u.type) AND NOT FIND_IN_SET('Bot', u.type)
+                AND NOT EXISTS (SELECT 1 FROM wD_BotGameQueue q WHERE q.userID = u.id
+                                AND q.startedTime IS NULL AND q.finishedTime IS NULL);" 2>/dev/null
+          sleep 5
+        done
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  ready:
+    image: "node:20-alpine"
+    environment:
+      PLAYER_NAME: "${PLAYER_NAME:-player}"
+      PLAYER_PASSWORD: "${PLAYER_PASSWORD:-diplomacy}"
+    command:
+      - sh
+      - -c
+      - |
+        cat <<EOF
+
+        ==========================================================================================
+          webDiplomacy is up:  http://localhost:43000
+
+          Log on as  $$PLAYER_NAME / $$PLAYER_PASSWORD, or just open
+            http://localhost:43000/botgamecreate.php?loginuser=$$PLAYER_NAME&loginpass=$$PLAYER_PASSWORD
+
+          On "Create a new game against bots": name the game, pick Classic and your country, leave
+          "Full-press" selected and press Create. The other six countries are diplobot bots; write
+          to them in the board's press panel. A turn moves on as soon as everyone is ready.
+
+          Bots: docker compose logs -f bots      Stop: docker compose stop  (not down)
+        ==========================================================================================
+        EOF
+    depends_on:
+      board: {condition: service_completed_successfully}
+      bots: {condition: service_started}
+      queue: {condition: service_started}
+
+volumes:
+  # Named so the models an earlier `docker run ... -v diplobot-ollama:/root/.ollama ollama/ollama` downloaded are
+  # reused. If that volume exists, compose warns it "was not created by Docker Compose"; that's harmless.
+  ollama:
+    name: diplobot-ollama
