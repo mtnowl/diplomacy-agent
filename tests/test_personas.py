@@ -110,3 +110,79 @@ def test_bots_do_not_negotiate_with_bots(gmap, game_json):
     bot._handle_messages(lg, mem, nego, None, "")
     assert bot.client.sent == [ENGLAND]
     assert not mem.active(s.turn, country=GERMANY) and mem.active(s.turn, kind="peace", country=ENGLAND)
+
+
+def test_bots_ready_up_as_soon_as_the_humans_are(gmap, game_json):
+    import time
+    s = make_state(gmap, game_json, "France")
+    s.members[ENGLAND].is_bot = False
+    s.members[ITALY].is_bot = False
+    mem = GameMemory(game_id=1, country=FRANCE, phase_started_at=time.time())
+    bot = _bot()
+    lg = SimpleNamespace(state=s)
+    s.order_status = {ENGLAND: ["Saved", "Completed", "Ready"], ITALY: ["Saved"]}
+    assert not bot._ready(lg, mem, True, time.time())         # Italy is still thinking
+    s.order_status[ITALY] = ["Saved", "Ready"]
+    assert bot._ready(lg, mem, True, time.time())
+    s.order_status[ITALY] = None                               # hidden (anonymous game): wait for the timer
+    assert not bot._ready(lg, mem, True, time.time())
+
+
+def test_check_humans_ready_plays_the_game_at_once():
+    bot = _bot()
+    statuses = {"members": [{"countryID": ENGLAND, "orderStatus": ["Saved"]},
+                            {"countryID": GERMANY, "orderStatus": []}]}
+    bot.client.fetch_file = lambda ref: statuses
+    played = []
+    bot.play_game = played.append
+    bot.waiting = {7: ("cache/games/7/status.json", {ENGLAND})}
+    bot.check_humans_ready()
+    assert played == [] and 7 in bot.waiting
+    statuses["members"][0]["orderStatus"] = ["Saved", "Ready"]
+    bot.check_humans_ready()
+    assert played == [7] and 7 not in bot.waiting
+
+
+def test_bots_do_not_repeat_offers(gmap, game_json, tmp_path):
+    s = make_state(gmap, game_json, "France", units=[("France", "Army", "Paris"), ("Germany", "Army", "Picardy")])
+    s.members[GERMANY].is_bot = False
+    assert GERMANY in s.neighbours_of(FRANCE)
+    mem = GameMemory(game_id=1, country=FRANCE)
+    bot = _bot(persona=None)
+    nego = Negotiator(None, s, mem, persona=bot.account.resolved_persona())
+    bot._send_openers(mem, nego, Relations(), None, "")
+    assert bot.client.sent == [GERMANY] and mem.offered(GERMANY, "peace")
+    # a year later England never answered: no second peace offer, and nothing else new to say means no message
+    s.turn, mem.sent_this_phase, bot.client.sent = 2, {}, []
+    bot._send_openers(mem, nego, mem.relations(2, "2-Diplomacy"), None, "")
+    assert bot.client.sent == []
+    # peace agreed and then lapsed: it may be offered once more
+    from diplobot.memory import Agreement
+    mem.add_agreement(Agreement(kind="peace", country=GERMANY, made_turn=2, expires_turn=6))
+    s.turn, mem.sent_this_phase = 8, {}
+    bot._send_openers(mem, nego, mem.relations(8, "8-Diplomacy"), None, "")
+    assert bot.client.sent == [GERMANY]
+    # memory written before offers were remembered counts past conversations as peace offered
+    path = tmp_path / "m.json"
+    old = GameMemory(game_id=1, country=FRANCE, conversations={str(GERMANY): [{"from": "France", "text": "hi",
+                                                                             "turn": 0}]})
+    old.save(path)
+    import json
+    data = json.loads(path.read_text())
+    del data["offers"]
+    path.write_text(json.dumps(data))
+    assert GameMemory.load(path, 1, FRANCE).offered(GERMANY, "peace")
+
+
+def test_no_dmz_only_openers_after_the_first_spring(gmap, game_json):
+    s = make_state(gmap, game_json, "France", turn=2, units=[("France", "Army", "Paris"),
+                                                             ("Germany", "Army", "Picardy")])
+    from diplobot.memory import Agreement
+    mem = GameMemory(game_id=1, country=FRANCE, conversations={str(GERMANY): [{"from": "Germany", "text": "hi",
+                                                                              "turn": 0}]})
+    mem.add_agreement(Agreement(kind="peace", country=GERMANY, made_turn=1, expires_turn=5))
+    nego = Negotiator(None, s, mem)
+    assert nego.compose_opening(GERMANY, mem.relations(2, "2-Diplomacy"), None) == ("", [])
+    s.turn = 0      # in the first spring the same border is worth proposing
+    text, props = nego.compose_opening(GERMANY, mem.relations(0, "0-Diplomacy"), None)
+    assert text and "dmz" in [p.type for p in props]

@@ -71,7 +71,8 @@ and finally prints:
 
 On "Create a new game against bots", name the game, pick Classic and **your country**, leave "Full-press" selected
 and press Create: the other six countries are diplobot bots. Write to them in the board's press panel and enter your
-orders; a turn moves on as soon as everyone is ready (bots ready up after `negotiation_seconds`).
+orders; a turn moves on as soon as everyone is ready (bots ready up after `negotiation_seconds`, or within a couple
+of seconds of you marking your orders ready, whichever comes first).
 
 The first run takes a while (the database install, the board build and a few GB of model); after that it's up in
 seconds. `docker compose up -d` runs it in the background; `docker compose logs ready` shows the URL again and
@@ -131,8 +132,11 @@ every active game its accounts are members of. Bot accounts can join open games 
 See `config.example.toml`. The main knobs:
 
 - `negotiation_seconds`: how long bots talk before readying their movement orders (orders are saved from the
-  first poll, so nothing is missed if the deadline comes first).
-- `max_replies_per_phase` / `max_openers_per_phase`: message limits, so bots don't flood you.
+  first poll, so nothing is missed if the deadline comes first). Once every human player is ready the bots ready up
+  straight away; `ready_check_seconds` is how often they look for that between polls.
+- `max_replies_per_phase` / `max_openers_per_phase`: message limits, so bots don't flood you. Bots also never repeat
+  an offer: each proposes peace to you once (again only after an agreed peace lapses), and after the first spring a
+  bot only starts a conversation to offer peace or an alliance, never just to suggest a demilitarised zone.
 - `[llm]`: model server and model. `enabled = false` or `--no-llm` plays with template messages.
 - `[[bots]] persona`: a preset name, or a sentence describing the bot's voice (which plays the standard way: every
   proposal weighed on its merits). `voice` optionally overrides a preset's default voice. Presets:

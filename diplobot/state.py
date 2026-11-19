@@ -45,10 +45,12 @@ class GameState:
     members: dict[int, Member] = field(default_factory=dict)
     order_slots: list[dict] = field(default_factory=list)       # our placeholder orders from playercontext
     history: list[dict] = field(default_factory=list)           # history.json phases, oldest first
+    order_status: dict[int, list[str] | None] = field(default_factory=dict)  # status.json; None when hidden
 
     # ------------------------------------------------------------------ construction
     @classmethod
-    def build(cls, gmap: GameMap, game_json: dict, context: dict, history_json: dict | None = None) -> "GameState":
+    def build(cls, gmap: GameMap, game_json: dict, context: dict, history_json: dict | None = None,
+              status_json: dict | None = None) -> "GameState":
         ctx_game = context.get("game", {})
         me = context["member"]["countryID"] if context.get("member") else 0
         state = cls(
@@ -85,10 +87,20 @@ class GameState:
             )
         if context.get("orders"):
             state.order_slots = list(context["orders"].get("orders") or [])
+        if status_json and (status_json.get("turn"), status_json.get("phase")) == (state.turn, state.phase):
+            state.order_status = {m["countryID"]: m.get("orderStatus") for m in status_json.get("members", [])}
         if history_json:
             state.history = list(history_json.get("phases") or [])
             state.standoffs |= state._standoffs_from_history()
         return state
+
+    def humans(self) -> set[int]:
+        """Countries a person is playing (in an anonymous game every player looks human)."""
+        return {c for c, m in self.members.items() if not m.is_bot and m.status == "Playing" and c != self.me}
+
+    def humans_ready(self) -> bool:
+        """Whether every human still playing has marked their orders ready (or has nothing to order)."""
+        return all_ready(self.humans(), self.order_status)
 
     def _standoffs_from_history(self) -> set[int]:
         """Sea zones aren't listed in game.json, so find bounces there from the last adjudicated movement phase."""
@@ -174,3 +186,8 @@ class GameState:
 
     def unit_label(self, u: Unit) -> str:
         return f"{'A' if u.type == 'Army' else 'F'} {self.map.name(u.terr)}"
+
+
+def all_ready(countries: set[int], order_status: dict[int, list[str] | None]) -> bool:
+    """Whether each of these countries is Ready (or has no orders) by status.json; False if any status is hidden."""
+    return bool(countries) and all(bool({"Ready", "None"} & set(order_status.get(c) or [])) for c in countries)

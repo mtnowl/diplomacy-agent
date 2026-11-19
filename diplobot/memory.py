@@ -30,6 +30,15 @@ class Agreement:
         return True
 
 
+def offer_keys(kind: str, territories: list[int] | None = None, against: int | None = None) -> list[str]:
+    """How GameMemory.offers records a proposal: one key per thing offered."""
+    if kind == "dmz":
+        return [f"dmz:{t}" for t in territories or []]
+    if kind == "alliance":
+        return [f"alliance:{against}"]
+    return [kind]
+
+
 @dataclass
 class GameMemory:
     game_id: int
@@ -50,6 +59,9 @@ class GameMemory:
     journal: list[str] = field(default_factory=list)
     pending: dict[str, dict] = field(default_factory=dict)   # countryID -> {"turn", "proposals", "text"} we sent
     finished_message_sent: bool = False
+    # what we have proposed to each country unprompted ('peace', 'alliance:5', 'dmz:12'), so we never pester a
+    # player with the same offer: countryID -> keys. Peace may be offered again once an agreed peace has lapsed.
+    offers: dict[str, list[str]] = field(default_factory=dict)
     draw_voted: bool = False
 
     # ------------------------------------------------------------------ persistence
@@ -59,6 +71,14 @@ class GameMemory:
             try:
                 data = json.loads(path.read_text())
                 data["agreements"] = [Agreement(**a) for a in data.get("agreements", [])]
+                if "offers" not in data:
+                    # written before offers were remembered: anyone we've talked to has had our peace offer
+                    data["offers"] = {c: ["peace"] for c, conv in data.get("conversations", {}).items() if conv}
+                    for c, pend in data.get("pending", {}).items():
+                        data["offers"].setdefault(c, ["peace"]).extend(
+                            k for p in pend.get("proposals", [])
+                            for k in offer_keys(p["type"], p.get("territories"), p.get("against")))
+                data["offers"] = {c: list(dict.fromkeys(keys)) for c, keys in data["offers"].items()}
                 mem = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
                 if mem.game_id == game_id and mem.country == country:
                     return mem
@@ -95,7 +115,16 @@ class GameMemory:
         self.seen_message_ids.append(message_id)
         self.seen_message_ids = self.seen_message_ids[-500:]
 
+    def offered(self, country: int, key: str) -> bool:
+        return key in self.offers.get(str(country), [])
+
+    def note_offers(self, country: int, keys: list[str]) -> None:
+        made = self.offers.setdefault(str(country), [])
+        made.extend(k for k in keys if k not in made)
+
     def add_agreement(self, ag: Agreement) -> None:
+        if ag.kind in ("peace", "alliance") and self.offered(ag.country, "peace"):
+            self.offers[str(ag.country)].remove("peace")     # so we may offer to renew it once it lapses
         # replace an equivalent older agreement rather than piling up duplicates
         self.agreements = [a for a in self.agreements if not (
             a.kind == ag.kind and a.country == ag.country and a.territories == ag.territories

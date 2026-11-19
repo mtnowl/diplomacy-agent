@@ -115,6 +115,8 @@ Types:
 - "threat": they threaten us
 - "other": anything else
 Only include fields that apply. Use plain territory names (e.g. "Burgundy", "North Sea", "Spain (North Coast)").
+Players often write three-letter abbreviations ("Bur", "rum", "A Mun - Ruh"); the full name follows each one in
+brackets, e.g. "give me rum (Rumania)" asks for the territory Rumania. Answer with the full names.
 needs_reply is false only for short acknowledgements like "ok" or "thanks".
 answer_to_our_proposal says whether the message agrees to what we last proposed to them (if we proposed anything):
 "accept" if they agree to all of it, "partial" if they agree to only some of it (then list the kinds they agreed to in
@@ -133,21 +135,7 @@ _TERR = r"([A-Za-z][A-Za-z.\- ]{1,30}?(?:\s*\((?:north|south|east|west) coast\))
 
 def _find_terrs(state: GameState, text: str) -> list[int]:
     """Every territory name or abbreviation mentioned in the text, in order of appearance."""
-    found: list[tuple[int, int]] = []
-    lowered = text.lower()
-    for t in state.map.terr.values():
-        for name in {t.name.lower()}:
-            for mm in re.finditer(r"(?<![a-z])" + re.escape(name) + r"(?![a-z])", lowered):
-                found.append((mm.start(), t.id))
-    # prefer the longest match at a position (e.g. "Spain (North Coast)" over "Spain")
-    found.sort(key=lambda x: (x[0], -len(state.map.name(x[1]))))
-    out, last_end = [], -1
-    for pos, tid in found:
-        if pos < last_end:
-            continue
-        out.append(tid)
-        last_end = pos + len(state.map.name(tid))
-    return out
+    return [tid for _, _, tid, _ in state.map.mentions(text)]
 
 
 def regex_interpret(state: GameState, text: str) -> list[Proposal]:
@@ -245,7 +233,8 @@ class Negotiator:
                     {"role": "user", "content": EXTRACT_EXAMPLE_USER},
                     {"role": "assistant", "content": EXTRACT_EXAMPLE_ASSISTANT},
                     {"role": "user", "content": f"We are {self.me_name}.{context} Message from "
-                                                f"{self.s.map.country_name(sender)}: \"{text}\""},
+                                                f"{self.s.map.country_name(sender)}: "
+                                                f"\"{self.s.map.expand_abbreviations(text)}\""},
                 ], max_tokens=350)
                 summary = str(data.get("summary") or summary)
                 needs_reply = bool(data.get("needs_reply", True))
@@ -570,7 +559,8 @@ class Negotiator:
     def _write(self, instruction: str, to: int, fallback: str) -> str:
         if not self.llm:
             return fallback
-        convo = "\n".join(f"{c['from']}: {c['text']}" for c in self.mem.conversation(to, 8)) or "(no messages yet)"
+        convo = "\n".join(f"{c['from']}: {self.s.map.expand_abbreviations(c['text'])}"
+                          for c in self.mem.conversation(to, 8)) or "(no messages yet)"
         prompt = (f"{board_brief(self.s, focus=to)}\n"
                   f"Agreements with {self.s.map.country_name(to)}: {relations_brief(self.s, self.mem, focus=to)}.\n"
                   f"Conversation so far with {self.s.map.country_name(to)}:\n{convo}\n\n{instruction}\n"
@@ -623,7 +613,7 @@ class Negotiator:
                 lines.append(f"- You would like to agree to {what} but CAN'T: {d.reason}. Apologise and explain.")
             else:
                 lines.append(f"- You REFUSE {what}, politely. (Your private reason: {d.reason})")
-        instruction = (f"{m.country_name(sender)} just wrote: \"{text}\"\n"
+        instruction = (f"{m.country_name(sender)} just wrote: \"{m.expand_abbreviations(text)}\"\n"
                        f"What you have decided:\n" + "\n".join(lines) + "\n"
                        "Now write your reply as a natural, friendly message in your own voice: confirm what you "
                        "agree to, and gently explain what you won't do. Don't agree to anything else, and don't copy "
@@ -641,8 +631,12 @@ class Negotiator:
         return " ".join(parts)
 
     def compose_opening(self, to: int, rel: Relations, plan: Plan | None) -> tuple[str, list[Proposal]]:
-        """A message we start: propose peace and keep shared borders empty, or point at a common enemy."""
+        """A message we start: propose peace and keep shared borders empty, or point at a common enemy.
+
+        Nothing is proposed twice to the same player (see GameMemory.offers), and after the first spring a
+        demilitarised zone alone is no reason to write: with nothing new to say there is no message."""
         s, m = self.s, self.s.map
+        mem = self.mem
         proposals: list[Proposal] = []
         wanted = plan.wanted if plan else set()
         their = {m.parent(u.terr) for u in s.units_of(to)}
@@ -651,16 +645,21 @@ class Negotiator:
         for t in mine:
             for n in m.neighbours(t):
                 if any(n in m.neighbours(x) or n == x for x in their) and n not in wanted \
-                        and s.unit_at(n) is None and not (m.terr[n].supply and s.sc_owner.get(n) == s.me):
+                        and s.unit_at(n) is None and not (m.terr[n].supply and s.sc_owner.get(n) == s.me) \
+                        and n not in rel.dmz and not mem.offered(to, f"dmz:{n}"):
                     border.add(n)
         border = set(sorted(border, key=lambda t: m.name(t))[:2])
-        if to not in rel.peace and to != rel.target:
+        if to not in rel.peace and to != rel.target and not mem.offered(to, "peace"):
             proposals.append(Proposal("peace"))
         if border:
             proposals.append(Proposal("dmz", territories=sorted(border)))
         common = rel.target if rel.target not in (None, to) and rel.target in s.neighbours_of(to) else None
+        if common is not None and mem.offered(to, f"alliance:{common}"):
+            common = None
         if common:
             proposals.append(Proposal("alliance", against=common))
+        if s.turn > 0 and all(p.type == "dmz" for p in proposals):
+            proposals = []
         asks = []
         for p in proposals:
             if p.type == "peace":

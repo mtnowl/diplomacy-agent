@@ -46,6 +46,7 @@ class Config:
     data_dir: Path = Path(".diplobot")
     poll_seconds: float = 15.0
     negotiation_seconds: float = 120.0     # how long to talk before marking orders ready in a movement phase
+    ready_check_seconds: float = 2.0       # between polls, how often to check whether the humans are all ready
     max_replies_per_phase: int = 4         # per correspondent, so a bot doesn't flood a player
     max_openers_per_phase: int = 3         # conversations a bot starts in a movement phase
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -61,7 +62,8 @@ class Config:
             else:
                 raise FileNotFoundError(f"Config file {p} not found")
         cfg = cls()
-        for key in ("server_url", "poll_seconds", "negotiation_seconds", "max_replies_per_phase",
+        for key in ("server_url", "poll_seconds", "negotiation_seconds", "ready_check_seconds",
+                    "max_replies_per_phase",
                     "max_openers_per_phase"):
             if key in data:
                 setattr(cfg, key, type(getattr(cfg, key))(data[key]))
