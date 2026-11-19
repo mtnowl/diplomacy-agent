@@ -61,7 +61,8 @@ class DiploBot:
     def play_game(self, game_id: int) -> None:
         lg = load_game(self.client, game_id)
         s = lg.state
-        if not s.me:
+        # the game list is fetched once per poll, and a game can end (or be drawn) while we work through the others
+        if not s.me or s.phase not in ("Diplomacy", "Retreats", "Builds"):
             return
         path = self.memory_path(game_id)
         mem = GameMemory.load(path, game_id, s.me)

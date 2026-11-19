@@ -53,13 +53,24 @@ def cmd_run(args) -> int:
 
 def cmd_setup(args) -> int:
     from .local import LocalStack
-    stack = LocalStack(db_container=args.db_container, php_container=args.php_container)
+    stack = LocalStack(db_container=args.db_container, php_container=args.php_container, db_host=args.db_host)
     path = Path(args.config)
     cfg = Config.load(path) if path.exists() else Config()
     if args.server_url:
         cfg.server_url = args.server_url
-    stack.start_processing()
-    accounts = stack.provision_bots(args.bots, prefix=args.prefix)
+    if args.model:
+        cfg.llm.model = args.model
+    if args.db_host:
+        stack.start_processing()   # compose.yml's init service has run tools/wd_init.php already
+    else:
+        stack.init_site()
+    # botgamecreate.php may seat any of the existing <prefix>N bot accounts, so keep them all playing
+    if not args.prefix.isidentifier():
+        raise SystemExit(f"Bad prefix {args.prefix!r}")
+    rows = stack.sql(f"SELECT username FROM wD_Users WHERE username REGEXP '^{args.prefix}[0-9]+$' "
+                     "AND FIND_IN_SET('Bot', type);")
+    count = max([args.bots] + [int(r[0][len(args.prefix):]) for r in rows])
+    accounts = stack.provision_bots(count, prefix=args.prefix)
     known = {b.name: b for b in cfg.bots}
     from .config import BotConfig
     cfg.bots = [known.get(a["username"]) or BotConfig(a["username"], a["apiKey"],
@@ -116,6 +127,14 @@ def cmd_admin(args) -> int:
     from .local import LocalStack
     LocalStack(db_container=args.db_container).make_admin(args.username)
     print(f"{args.username} is now an admin")
+    return 0
+
+
+def cmd_player(args) -> int:
+    from .local import LocalStack
+    stack = LocalStack(db_container=args.db_container, php_container=args.php_container)
+    stack.init_site(player=(args.username, args.password))
+    print(f"Account {args.username} ready to log on with password {args.password!r}; it is an admin")
     return 0
 
 
@@ -217,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, func, help_ in (("setup", cmd_setup, "create bot accounts + API keys and write the config"),
                               ("create-game", cmd_create_game, "create and start a game with the bots"),
                               ("make-admin", cmd_admin, "make a registered user an admin"),
+                              ("player", cmd_player, "create an account to log on to the site with (an admin)"),
                               ("unpause", cmd_unpause, "let the gamemaster process games again")):
         lp = lsub.add_parser(name, help=help_)
         lp.add_argument("--db-container", default="webdiplomacy-db")
@@ -228,6 +248,8 @@ def main(argv: list[str] | None = None) -> int:
             lp.add_argument("--prefix", default="dipgpt",
                             help="username prefix; botgamecreate.php picks full-press bots named dipgpt*")
             lp.add_argument("--server-url")
+            lp.add_argument("--db-host", help="reach the database at this host with a mysql client, not docker exec")
+            lp.add_argument("--model", help="language model for the bots (written to [llm] model)")
             lp.add_argument("--tester", help="also create a non-bot account with this name, for `diplobot say`")
         elif name == "create-game":
             lp.add_argument("-c", "--config", default="config.toml")
@@ -240,6 +262,9 @@ def main(argv: list[str] | None = None) -> int:
                                                                     "RulebookPress"])
         elif name == "make-admin":
             lp.add_argument("username")
+        elif name == "player":
+            lp.add_argument("username")
+            lp.add_argument("--password", required=True)
 
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
