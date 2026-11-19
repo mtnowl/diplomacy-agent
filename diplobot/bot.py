@@ -1,0 +1,309 @@
+"""The bot loop: for each account, find its games, talk, plan and submit orders."""
+from __future__ import annotations
+
+import json
+import logging
+import random
+import time
+from pathlib import Path
+
+from .api import WebDipClient, WebDipError
+from .config import BotConfig, Config
+from .llm import LLM
+from .loader import LoadedGame, clean_text, load_game
+from .memory import GameMemory
+from .orders import Order
+from .press import Negotiator, find_betrayals
+from .strategy import Planner, choose_target
+
+log = logging.getLogger("diplobot")
+
+PRIVATE_PRESS = ("Regular", "RulebookPress")
+
+
+class DiploBot:
+    def __init__(self, cfg: Config, account: BotConfig, llm: LLM | None, only_games: set[int] | None = None):
+        self.cfg = cfg
+        self.only_games = only_games
+        self.account = account
+        self.llm = llm
+        self.client = WebDipClient(cfg.server_url, account.api_key)
+        self.log = logging.getLogger(f"diplobot.{account.name}")
+
+    # ------------------------------------------------------------------ outer loop
+    def poll_once(self) -> None:
+        try:
+            games = self.client.list_games()
+        except WebDipError as exc:
+            self.log.error("Could not list games: %s", exc)
+            return
+        for g in games:
+            if g.get("phase") not in ("Diplomacy", "Retreats", "Builds") or g.get("gameOver", "No") != "No":
+                continue
+            if g.get("status") not in ("Playing", "Left") or g.get("processStatus") != "Not-processing":
+                continue
+            if self.only_games and int(g["gameID"]) not in self.only_games:
+                continue
+            try:
+                self.play_game(int(g["gameID"]))
+            except WebDipError as exc:
+                if exc.status == 400 and ("Invalid turn" in exc.message or "Invalid phase" in exc.message):
+                    self.log.info("Game %s moved on while we were thinking; will catch up next poll", g.get("gameID"))
+                else:
+                    self.log.error("Game %s: API error: %s", g.get("gameID"), exc)
+            except Exception:  # noqa: BLE001 - one bad game must not stop the others
+                self.log.exception("Game %s: unexpected error", g.get("gameID"))
+
+    def memory_path(self, game_id: int) -> Path:
+        return self.cfg.data_dir / self.account.name / f"game-{game_id}.json"
+
+    # ------------------------------------------------------------------ one game
+    def play_game(self, game_id: int) -> None:
+        lg = load_game(self.client, game_id)
+        s = lg.state
+        if not s.me:
+            return
+        path = self.memory_path(game_id)
+        mem = GameMemory.load(path, game_id, s.me)
+        tag = f"[{s.map.country_name(s.me)} #{game_id} {s.turn_text} {s.phase}]"
+        phase_key = f"{s.turn}-{s.phase}"
+        now = time.time()
+        if mem.phase_key != phase_key:
+            mem.phase_key = phase_key
+            mem.phase_started_at = now
+            mem.sent_this_phase = {}
+            mem.last_submission = ""
+            mem.agreements = [a for a in mem.agreements if a.expires_turn >= s.turn]
+            self.log.info("%s new phase", tag)
+
+        press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
+        nego = Negotiator(self.llm, s, mem, persona=self.account.persona,
+                          rng=random.Random(hash((game_id, s.me, phase_key))))
+
+        self._review_last_turn(lg, mem, nego, tag, press_ok)
+
+        rel = mem.relations(s.turn, phase_key)
+        if mem.target is None or mem.target not in s.active_countries() or mem.target in rel.allies \
+                or (mem.target in rel.peace and s.turn % 2 == 0):
+            # re-pick each spring if the target is someone we've since made peace with
+            mem.target = choose_target(s, rel)
+        rel.target = mem.target
+        plan = Planner(s, rel, seed=hash((game_id, s.me, phase_key))).plan()
+
+        # Talk: answer what came in, then open conversations of our own
+        if press_ok:
+            changed = self._handle_messages(lg, mem, nego, plan, tag)
+            if s.phase == "Diplomacy" and mem.openers_sent_phase != phase_key:
+                if changed:
+                    rel = mem.relations(s.turn, phase_key)
+                changed |= self._send_openers(mem, nego, rel, plan, tag)
+                mem.openers_sent_phase = phase_key
+            if changed:
+                rel = mem.relations(s.turn, phase_key)
+                plan = Planner(s, rel, seed=hash((game_id, s.me, phase_key))).plan()
+            if mem.draw_voted and s.phase == "Diplomacy":
+                self._vote_draw(s, mem, tag)
+
+        # Orders
+        ready = self._ready(lg, mem, press_ok, now)
+        self._submit(lg, mem, plan.orders, ready, tag, plan.notes)
+        mem.save(path)
+
+    # ------------------------------------------------------------------ pieces
+    def _review_last_turn(self, lg: LoadedGame, mem: GameMemory, nego: Negotiator, tag: str, press_ok: bool):
+        """Once per adjudicated movement phase: did anyone break an agreement with us, or keep a promise?"""
+        s = lg.state
+        last = s.last_movement_phase()
+        if not last or last["turn"] <= mem.history_checked_turn:
+            return
+        mem.history_checked_turn = last["turn"]
+        key = f"{last['turn']}-Diplomacy"
+        for a in [a for a in mem.agreements if a.kind == "their_support" and a.phase == key]:
+            kept = any(o.get("countryID") == a.country and o.get("type") == "Support move"
+                       and o.get("fromTerrID") and s.map.parent(o["fromTerrID"]) == a.frm
+                       and o.get("toTerrID") and s.map.parent(o["toTerrID"]) == a.to
+                       for o in last.get("orders") or [])
+            mem.adjust_trust(a.country, 0.1 if kept else -0.15)
+            mem.log(s.turn_text, f"{s.map.country_name(a.country)} {'kept' if kept else 'broke'} a support promise")
+        for country, events in find_betrayals(s, mem).items():
+            name = s.map.country_name(country)
+            self.log.info("%s %s betrayed us: %s", tag, name, "; ".join(events))
+            mem.log(s.turn_text, f"{name} betrayed us: {'; '.join(events)}")
+            mem.break_with(country)
+            mem.adjust_trust(country, -0.4)
+            mem.target = country
+            if press_ok:
+                self._send(lg, mem, country, nego.compose_betrayal(country, events), tag)
+
+    def _handle_messages(self, lg: LoadedGame, mem: GameMemory, nego: Negotiator, plan, tag: str) -> bool:
+        s = lg.state
+        msgs = (lg.context.get("messages") or {}).get("messages") or []
+        changed = False
+        for msg in sorted(msgs, key=lambda x: (x.get("timeSent", 0), x.get("id", 0))):
+            mid = msg.get("id")
+            if mid in mem.seen_message_ids:
+                continue
+            mem.mark_seen(mid)
+            sender, to = msg.get("fromCountryID"), msg.get("toCountryID")
+            if to != s.me or sender in (0, s.me, None) or sender not in s.members:
+                continue
+            text = clean_text(msg.get("message", ""))
+            if not text:
+                continue
+            name = s.map.country_name(sender)
+            repeat = any(c["from"] == name and c["text"] == text for c in mem.conversation(sender, 6))
+            mem.add_message(sender, name, text, s.turn)
+            self.log.info("%s <- %s: %s", tag, name, text)
+            interp = nego.interpret(sender, text)
+            settled = nego.settle_pending(sender, interp)
+            decisions = nego.decide(sender, interp, plan)
+            if settled or any(d.accepted and d.proposal.type in ("peace", "alliance", "dmz", "support_request",
+                                                                  "support_offer") for d in decisions):
+                changed = True
+            summary = "; ".join(f"{d.proposal.type}={'yes' if d.accepted else 'no'}" for d in decisions
+                                if d.proposal.type not in ("other", "question"))
+            self.log.info("%s    understood: %s%s%s", tag, interp.summary,
+                          f" | decided: {summary}" if summary else "",
+                          f" | agreed to our proposal: {', '.join(settled)}" if settled else "")
+            substantive = [d for d in decisions if not d.redundant and d.proposal.type != "other"]
+            human = not s.members[sender].is_bot
+            if human:
+                if not (interp.needs_reply or substantive or settled):
+                    continue
+            elif not substantive and not (interp.needs_reply and any(d.proposal.type == "other"
+                                                                     for d in decisions)):
+                # a bot's acknowledgement, or a repeat of something already agreed: no need to answer
+                continue
+            if repeat:
+                self.log.info("%s    (same message as before; not answering again)", tag)
+                continue
+            if mem.sent_this_phase.get(str(sender), 0) >= self.cfg.max_replies_per_phase:
+                self.log.info("%s    (reply limit reached for %s this phase)", tag, name)
+                continue
+            reply = nego.compose_reply(sender, text, decisions, settled)
+            self._send(lg, mem, sender, reply, tag)
+        return changed
+
+    def _send_openers(self, mem: GameMemory, nego: Negotiator, rel, plan, tag: str) -> bool:
+        s = nego.s
+        candidates = [c for c in s.neighbours_of(s.me) if c in s.members]
+        if s.turn == 0:
+            candidates = [c for c in s.members if c != s.me]   # say hello to everyone in the first spring
+        # not to enemies, and not where a conversation is already going this phase
+        candidates = [c for c in candidates if c not in mem.enemies and s.members[c].status == "Playing"
+                      and not mem.sent_this_phase.get(str(c))]
+        # in autumn only talk to those we have nothing with yet
+        if s.is_fall:
+            candidates = [c for c in candidates if not mem.active(s.turn, kind="peace", country=c)
+                          and not mem.active(s.turn, kind="alliance", country=c)]
+        # those we're at peace with first, then the rest; the target last
+        candidates.sort(key=lambda c: (c == mem.target, c not in rel.peace, nego.rng.random()))
+        limit = self.cfg.max_openers_per_phase + (2 if s.turn == 0 else 0)
+        for c in candidates[:limit]:
+            if mem.sent_this_phase.get(str(c), 0) >= self.cfg.max_replies_per_phase:
+                continue
+            text, proposals = nego.compose_opening(c, rel, plan)
+            if not text:
+                continue
+            mem.pending[str(c)] = {"turn": s.turn, "text": text, "proposals": [
+                {"type": p.type, "territories": p.territories, "against": p.against} for p in proposals]}
+            self._send_raw(s, mem, c, text, tag)
+        return False   # proposals only become agreements once accepted, so the plan is unchanged
+
+    def _send(self, lg: LoadedGame, mem: GameMemory, to: int, text: str, tag: str) -> None:
+        self._send_raw(lg.state, mem, to, text, tag)
+
+    def _send_raw(self, s, mem: GameMemory, to: int, text: str, tag: str) -> None:
+        if not text:
+            return
+        try:
+            self.client.send_message(s.game_id, s.me, to, text)
+        except WebDipError as exc:
+            self.log.warning("%s could not message %s: %s", tag, s.map.country_name(to), exc)
+            return
+        mem.sent_this_phase[str(to)] = mem.sent_this_phase.get(str(to), 0) + 1
+        mem.add_message(to, s.map.country_name(s.me), text, s.turn)
+        self.log.info("%s -> %s: %s", tag, s.map.country_name(to), text)
+
+    def _vote_draw(self, s, mem: GameMemory, tag: str) -> None:
+        try:
+            self.client.set_vote(s.game_id, s.me, "Draw", True)
+            self.log.info("%s voted for a draw", tag)
+        except WebDipError as exc:
+            self.log.warning("%s could not vote: %s", tag, exc)
+        mem.draw_voted = False
+
+    def _ready(self, lg: LoadedGame, mem: GameMemory, press_ok: bool, now: float) -> bool:
+        s = lg.state
+        if s.phase != "Diplomacy" or not press_ok:
+            return True
+        if now - mem.phase_started_at >= self.cfg.negotiation_seconds:
+            return True
+        if s.process_time and s.process_time - now < 2 * self.cfg.poll_seconds + 30:
+            return True
+        return False
+
+    def _submit(self, lg: LoadedGame, mem: GameMemory, orders: list[Order], ready: bool, tag: str,
+                notes: list[str]) -> None:
+        s = lg.state
+        if not orders and s.phase != "Builds":
+            if not s.order_slots:
+                return
+        body = [o.to_api() for o in orders]
+        key = json.dumps({"o": body, "r": ready}, sort_keys=True)
+        if key == mem.last_submission and self._server_has(lg, orders, ready):
+            return
+        returned = self.client.submit_orders(s.game_id, s.turn, s.phase, s.me, body, ready)
+        mem.last_submission = key
+        kept = 0
+        for o in orders:
+            if o.type == "Wait" or any(_same(o, r) for r in returned):
+                kept += 1
+            else:
+                self.log.warning("%s server did not keep order: %s %s", tag, o.describe(s), o.to_api())
+        desc = "; ".join(o.describe(s) for o in orders) or "(none)"
+        self.log.info("%s orders%s: %s%s", tag, " READY" if ready else " (saved, still negotiating)", desc,
+                      f"  [{'; '.join(notes)}]" if notes else "")
+        if kept < len(orders):
+            mem.last_submission = ""   # try again next poll
+
+
+    @staticmethod
+    def _server_has(lg: LoadedGame, orders: list[Order], ready: bool) -> bool:
+        """Whether the orders and ready flag the server holds (from this poll's playercontext) are ours."""
+        server = (lg.context.get("orders") or {}).get("orders") or []
+        status = (lg.context.get("member") or {}).get("orderStatus") or []
+        if ("Ready" in status) != ready:
+            return False
+        return all(o.type == "Wait" or any(_same(o, r) for r in server) for o in orders)
+
+
+def _same(o: Order, r: dict) -> bool:
+    if r.get("type") != o.type:
+        return False
+    if o.type in ("Build Army", "Build Fleet", "Destroy"):
+        return r.get("toTerrID") == o.to
+    return (r.get("terrID") == o.terr and (o.to is None or r.get("toTerrID") == o.to)
+            and (o.frm is None or r.get("fromTerrID") == o.frm))
+
+
+def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> None:
+    llm = None
+    if cfg.llm.enabled:
+        llm = LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
+        if llm.available():
+            log.info("Using language model %s at %s", cfg.llm.model, cfg.llm.base_url)
+        else:
+            log.warning("Language model at %s is not reachable; messages will use plain templates until it is",
+                        cfg.llm.base_url)
+    bots = [DiploBot(cfg, acct, llm, only_games) for acct in cfg.bots]
+    if not bots:
+        raise SystemExit("No bots configured: add [[bots]] entries with API keys to the config file")
+    log.info("Running %d bot(s) against %s: %s", len(bots), cfg.server_url, ", ".join(b.account.name for b in bots))
+    while True:
+        start = time.monotonic()
+        for b in bots:
+            b.poll_once()
+        if once:
+            break
+        time.sleep(max(1.0, cfg.poll_seconds - (time.monotonic() - start)))

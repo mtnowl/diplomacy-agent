@@ -1,0 +1,143 @@
+from conftest import COUNTRIES, make_state
+
+from diplobot.memory import Agreement, GameMemory
+from diplobot.orders import unit_options
+from diplobot.press import Interpretation, Negotiator, Proposal, regex_interpret
+from diplobot.strategy import Planner, Relations
+
+
+def test_every_planned_order_is_legal_for_every_power(gmap, game_json):
+    for country in COUNTRIES:
+        for seed in range(25):
+            s = make_state(gmap, game_json, country)
+            plan = Planner(s, Relations(), seed=seed).plan()
+            assert len(plan.orders) == len(s.my_units)
+            legal = {u: set(unit_options(s, u)) for u in s.my_units}
+            moves = []
+            for u, o in zip(s.my_units, plan.orders):
+                assert o in legal[u], f"{country}: {o.describe(s)} not legal"
+                if o.type == "Move":
+                    moves.append(gmap.parent(o.to))
+            assert len(moves) == len(set(moves)), f"{country}: two units move to the same place"
+            pairs = {(gmap.parent(u.terr), gmap.parent(o.to)) for u, o in zip(s.my_units, plan.orders)
+                     if o.type == "Move"}
+            assert not any((b, a) in pairs for a, b in pairs), f"{country}: own units swap places"
+
+
+def test_planner_respects_dmz_and_peace(gmap, game_json):
+    s = make_state(gmap, game_json, "France")
+    burgundy = gmap.find("Burgundy")
+    for seed in range(10):
+        plan = Planner(s, Relations(dmz={burgundy}), seed=seed).plan()
+        assert all(not (o.type == "Move" and gmap.parent(o.to) == burgundy) for o in plan.orders)
+    # at peace with England: France's fleet shouldn't head for the Channel... at least not into English centres
+    s2 = make_state(gmap, game_json, "France", units=[("France", "Fleet", "English Channel"),
+                                                      ("England", "Army", "London")])
+    for seed in range(10):
+        plan = Planner(s2, Relations(peace={COUNTRIES["England"]}), seed=seed).plan()
+        assert all(not (o.type == "Move" and gmap.parent(o.to) == gmap.find("London")) for o in plan.orders)
+
+
+def test_planner_keeps_promised_support(gmap, game_json):
+    s = make_state(gmap, game_json, "France", units=[
+        ("France", "Army", "Burgundy"), ("France", "Army", "Paris"), ("Germany", "Army", "Ruhr"),
+        ("England", "Army", "Belgium")])
+    rel = Relations(promised_supports=[(COUNTRIES["Germany"], gmap.find("Ruhr"), gmap.find("Belgium"))])
+    plan = Planner(s, rel, seed=1).plan()
+    assert any(o.type == "Support move" and o.frm == gmap.find("Ruhr") and o.to == gmap.find("Belgium")
+               for o in plan.orders)
+
+
+def test_regex_understands_explicit_requests(gmap, game_json):
+    s = make_state(gmap, game_json, "France")
+    p = regex_interpret(s, "Could you support my army in Ruhr into Belgium? I won't attack you.")
+    kinds = {x.type for x in p}
+    sup = next(x for x in p if x.type == "support_request")
+    assert gmap.name(sup.frm) == "Ruhr" and gmap.name(sup.to) == "Belgium"
+    assert "peace" in kinds
+    p = regex_interpret(s, "Let's keep Burgundy empty this year, deal?")
+    dmz = next(x for x in p if x.type == "dmz")
+    assert [gmap.name(t) for t in dmz.territories] == ["Burgundy"]
+    p = regex_interpret(s, "I will support Bur - Mun if you like")
+    assert p[0].type == "support_offer"
+
+
+def test_negotiator_decides_supports_by_legality(gmap, game_json):
+    s = make_state(gmap, game_json, "France", units=[
+        ("France", "Army", "Burgundy"), ("France", "Fleet", "Brest"), ("Germany", "Army", "Ruhr"),
+        ("England", "Army", "Belgium")])
+    mem = GameMemory(game_id=1, country=COUNTRIES["France"])
+    nego = Negotiator(None, s, mem)
+    ok = nego.decide(COUNTRIES["Germany"], Interpretation("", [
+        Proposal("support_request", frm=gmap.find("Ruhr"), to=gmap.find("Belgium"))]), None)
+    assert ok[0].accepted
+    assert mem.active(s.turn, kind="support")
+    bad = nego.decide(COUNTRIES["Germany"], Interpretation("", [
+        Proposal("support_request", frm=gmap.find("Ruhr"), to=gmap.find("Burgundy"))]), None)
+    assert not bad[0].accepted and "our own unit" in bad[0].reason
+    unreachable = nego.decide(COUNTRIES["Germany"], Interpretation("", [
+        Proposal("support_request", frm=gmap.find("Ruhr"), to=gmap.find("Kiel"))]), None)
+    assert not unreachable[0].accepted
+
+
+def test_peace_and_pending_proposals(gmap, game_json):
+    s = make_state(gmap, game_json, "France")
+    mem = GameMemory(game_id=1, country=COUNTRIES["France"])
+    nego = Negotiator(None, s, mem)
+    d = nego.decide(COUNTRIES["Italy"], Interpretation("", [Proposal("peace")]), None)
+    assert d[0].accepted and not d[0].redundant
+    again = nego.decide(COUNTRIES["Italy"], Interpretation("", [Proposal("peace")]), None)
+    assert again[0].redundant
+    # we proposed a DMZ to Germany; "sounds good" settles it
+    mem.pending[str(COUNTRIES["Germany"])] = {"turn": 0, "text": "Keep Burgundy empty?", "proposals": [
+        {"type": "dmz", "territories": [gmap.find("Burgundy")], "against": None}]}
+    interp = nego.interpret(COUNTRIES["Germany"], "Sounds good to me!")
+    assert interp.answer_to_ours == "accept"
+    assert nego.settle_pending(COUNTRIES["Germany"], interp)
+    rel = mem.relations(s.turn, "0-Diplomacy")
+    assert gmap.find("Burgundy") in rel.dmz and COUNTRIES["Italy"] in rel.peace
+
+
+def test_memory_roundtrip(tmp_path):
+    mem = GameMemory(game_id=3, country=2)
+    mem.add_agreement(Agreement(kind="dmz", country=4, made_turn=0, expires_turn=2, territories=[48]))
+    mem.adjust_trust(4, 0.2)
+    path = tmp_path / "m.json"
+    mem.save(path)
+    back = GameMemory.load(path, 3, 2)
+    assert back.agreements[0].territories == [48] and back.get_trust(4) == 0.7
+    assert GameMemory.load(path, 3, 5).agreements == []   # different country: fresh memory
+
+
+def test_partial_acceptance_only_settles_what_was_accepted(gmap, game_json):
+    s = make_state(gmap, game_json, "Austria")
+    mem = GameMemory(game_id=1, country=COUNTRIES["Austria"])
+    nego = Negotiator(None, s, mem)
+    russia = COUNTRIES["Russia"]
+    mem.pending[str(russia)] = {"turn": 0, "text": "Peace, and keep Rumania and Galicia empty?", "proposals": [
+        {"type": "peace", "territories": [], "against": None},
+        {"type": "dmz", "territories": [gmap.find("Rumania"), gmap.find("Galicia")], "against": None}]}
+    interp = nego.interpret(russia, "Yes to peace, but I won't keep Rumania empty.")
+    assert interp.answer_to_ours == "partial"
+    made = nego.settle_pending(russia, interp)
+    assert made == ["peace"]
+    assert not mem.active(0, kind="dmz")
+
+
+def test_planner_supports_an_attack_it_can_win(gmap, game_json):
+    # France: A Burgundy and A Ruhr next to a lone German army in Munich (a centre Germany owns)
+    s = make_state(gmap, game_json, "France", turn=1, turn_text="Autumn, 1901", units=[
+        ("France", "Army", "Burgundy"), ("France", "Army", "Ruhr"), ("Germany", "Army", "Munich")],
+        owners={"Munich": "Germany", "Paris": "France", "Marseilles": "France", "Brest": "France",
+                **{t: "France" for t in ("Belgium", "Holland", "Kiel", "Berlin", "Denmark", "Spain", "Portugal",
+                                         "Sweden", "Norway", "Tunis", "Vienna", "Venice", "Trieste", "Rome",
+                                         "Naples", "Budapest", "Warsaw")}})
+    supported = 0
+    for seed in range(10):
+        plan = Planner(s, Relations(target=COUNTRIES["Germany"]), seed=seed).plan()
+        moves = [o for o in plan.orders if o.type == "Move" and o.to == gmap.find("Munich")]
+        sups = [o for o in plan.orders if o.type == "Support move" and o.to == gmap.find("Munich")]
+        if moves and sups:
+            supported += 1
+            assert sups[0].frm == moves[0].terr
+    assert supported >= 8

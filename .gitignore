@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+# bot memory and logs
+.diplobot*/
+logs/
+# configs hold API keys
+config.toml
+config.*.toml
+!config.example.toml
