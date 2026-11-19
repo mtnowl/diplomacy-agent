@@ -35,6 +35,10 @@ CLASSIC_ABBREVIATIONS = {
     "saint petersburg": "St. Petersburg", "constantinople": "Constantinople", "mid atlantic": "Mid-Atlantic Ocean",
 }
 
+# Abbreviations that are also everyday words in negotiation ("go to war", "are you a bot?", "thanks bud"). In free
+# text they only count as territories in an order-like context: "A War", "F Bot", "Mos - War".
+EVERYDAY_WORDS = {"war", "bot", "bud"}
+
 
 @dataclass
 class Territory:
@@ -80,11 +84,17 @@ class GameMap:
         self._names: dict[str, int] = {}
         for t in self.terr.values():
             self._names[_norm(t.name)] = t.id
+        self._abbrevs: dict[str, int] = {}          # lower-case abbreviation or alias as written -> territory
         if self.variant_name == "Classic":
             for abbr, full in CLASSIC_ABBREVIATIONS.items():
                 tid = self._names.get(_norm(full))
-                if tid is not None:
-                    self._names.setdefault(_norm(abbr), tid)
+                if tid is not None and _norm(abbr) not in self._names:
+                    self._names[_norm(abbr)] = tid
+                    self._abbrevs[abbr] = tid
+        # "Eng", "Fra", "Tur": the first three letters of a country's name, when no other country shares them
+        prefixes = [_norm(n)[:3] for n in self.countries.values()]
+        self.country_abbrevs: dict[str, int] = {_norm(n)[:3]: cid for cid, n in self.countries.items()
+                                                if prefixes.count(_norm(n)[:3]) == 1}
         self._dist_cache: dict[tuple[str, int], dict[int, int]] = {}
 
     # ------------------------------------------------------------------ basics
@@ -105,7 +115,7 @@ class GameMap:
         for cid, cname in self.countries.items():
             if _norm(cname) == n:
                 return cid
-        return None
+        return self.country_abbrevs.get(n)
 
     @property
     def supply_centers(self) -> list[int]:
@@ -129,6 +139,61 @@ class GameMap:
                     if f"({direction} coast)" in self.terr[child].name.lower():
                         return child
         return None
+
+    # ------------------------------------------------------------------ territories in free text
+    def mentions(self, text: str) -> list[tuple[int, int, int, bool]]:
+        """Territories named or abbreviated in the text, as (start, end, territory, is_abbreviation), in order.
+
+        Where names overlap the longest wins ("Spain (North Coast)" over "Spain"). Abbreviations that are everyday
+        words only count in an order-like context (see EVERYDAY_WORDS).
+        """
+        lowered = text.lower()
+        found: list[tuple[int, int, int, bool]] = []
+        candidates = [(t.name.lower(), t.id, False) for t in self.terr.values()]
+        candidates += [(a, tid, True) for a, tid in self._abbrevs.items()]
+        for name, tid, is_abbr in candidates:
+            for mm in re.finditer(r"(?<![a-z])" + re.escape(name) + r"(?![a-z])", lowered):
+                if is_abbr and name in EVERYDAY_WORDS and not self._order_context(text, mm.start(), mm.end()):
+                    continue
+                found.append((mm.start(), mm.end(), tid, is_abbr))
+        found.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        out, last_end = [], -1
+        for hit in found:
+            if hit[0] >= last_end:
+                out.append(hit)
+                last_end = hit[1]
+        return out
+
+    def _order_context(self, text: str, start: int, end: int) -> bool:
+        before, after = text[:start], text[end:]
+        if re.search(r"(?:^|[^A-Za-z])(?:A|F|[Aa]rmy|[Ff]leet)\s+$", before):
+            return True
+        arrow = r"\s*(?:->|=>|-|–|→)\s*"
+        prev = re.search(r"([A-Za-z.]+)" + arrow + "$", before)
+        nxt = re.match(arrow + r"([A-Za-z.]+)", after)
+        return bool(prev and self.find(prev.group(1))) or bool(nxt and self.find(nxt.group(1)))
+
+    def expand_abbreviations(self, text: str) -> str:
+        """The text with the full name after each territory or country abbreviation: "give me rum (Rumania)"."""
+        notes: list[tuple[int, str]] = []
+        taken: list[tuple[int, int]] = []
+        for start, end, tid, is_abbr in self.mentions(text):
+            taken.append((start, end))
+            if not is_abbr:
+                continue
+            name = self.name(tid)
+            country = self.country_abbrevs.get(text[start:end].lower())
+            if country is not None:
+                name = f"{self.country_name(country)} or {name}"
+            notes.append((end, name))
+        for mm in re.finditer(r"(?<![A-Za-z])([A-Za-z]{3})(?![A-Za-z])", text):
+            cid = self.country_abbrevs.get(mm.group(1).lower())
+            if cid is not None and not any(s <= mm.start() < e for s, e in taken):
+                notes.append((mm.end(), self.country_name(cid)))
+        for pos, name in sorted(notes, reverse=True):
+            if not text[pos:].lstrip().lower().startswith(f"({name.lower()}"):
+                text = f"{text[:pos]} ({name}){text[pos:]}"
+        return text
 
     # ------------------------------------------------------------------ adjacency
     def move_targets(self, unit_type: str, tid: int) -> list[int]:

@@ -11,9 +11,10 @@ from .api import WebDipClient, WebDipError
 from .config import BotConfig, Config
 from .llm import LLM
 from .loader import LoadedGame, clean_text, load_game
-from .memory import GameMemory
+from .memory import GameMemory, offer_keys
 from .orders import Order
 from .press import Negotiator, find_betrayals
+from .state import all_ready
 from .strategy import Planner, choose_target
 
 log = logging.getLogger("diplobot")
@@ -29,6 +30,8 @@ class DiploBot:
         self.llm = llm
         self.client = WebDipClient(cfg.server_url, account.api_key)
         self.log = logging.getLogger(f"diplobot.{account.name}")
+        # games where our orders are saved but not ready: gameID -> (status.json URL, the humans' countries)
+        self.waiting: dict[int, tuple[str, set[int]]] = {}
 
     # ------------------------------------------------------------------ outer loop
     def poll_once(self) -> None:
@@ -44,15 +47,32 @@ class DiploBot:
                 continue
             if self.only_games and int(g["gameID"]) not in self.only_games:
                 continue
+            self._play_safely(int(g["gameID"]))
+
+    def check_humans_ready(self) -> None:
+        """Between polls: take our turn at once in any game where every human has marked their orders ready."""
+        for game_id, (status_url, humans) in list(self.waiting.items()):
             try:
-                self.play_game(int(g["gameID"]))
-            except WebDipError as exc:
-                if exc.status == 400 and ("Invalid turn" in exc.message or "Invalid phase" in exc.message):
-                    self.log.info("Game %s moved on while we were thinking; will catch up next poll", g.get("gameID"))
-                else:
-                    self.log.error("Game %s: API error: %s", g.get("gameID"), exc)
-            except Exception:  # noqa: BLE001 - one bad game must not stop the others
-                self.log.exception("Game %s: unexpected error", g.get("gameID"))
+                status = self.client.fetch_file({"url": status_url})
+            except Exception as exc:  # noqa: BLE001 - the next poll will look again
+                self.log.debug("Game %s: could not read status: %s", game_id, exc)
+                continue
+            order_status = {m["countryID"]: m.get("orderStatus") for m in status.get("members", [])}
+            if all_ready(humans, order_status):
+                self.waiting.pop(game_id, None)
+                self.log.info("Game %s: the humans are ready, so we are too", game_id)
+                self._play_safely(game_id)
+
+    def _play_safely(self, game_id: int) -> None:
+        try:
+            self.play_game(game_id)
+        except WebDipError as exc:
+            if exc.status == 400 and ("Invalid turn" in exc.message or "Invalid phase" in exc.message):
+                self.log.info("Game %s moved on while we were thinking; will catch up next poll", game_id)
+            else:
+                self.log.error("Game %s: API error: %s", game_id, exc)
+        except Exception:  # noqa: BLE001 - one bad game must not stop the others
+            self.log.exception("Game %s: unexpected error", game_id)
 
     def memory_path(self, game_id: int) -> Path:
         return self.cfg.data_dir / self.account.name / f"game-{game_id}.json"
@@ -63,6 +83,7 @@ class DiploBot:
         s = lg.state
         # the game list is fetched once per poll, and a game can end (or be drawn) while we work through the others
         if not s.me or s.phase not in ("Diplomacy", "Retreats", "Builds"):
+            self.waiting.pop(game_id, None)
             return
         path = self.memory_path(game_id)
         mem = GameMemory.load(path, game_id, s.me)
@@ -108,6 +129,10 @@ class DiploBot:
         # Orders
         ready = self._ready(lg, mem, press_ok, now)
         self._submit(lg, mem, plan.orders, ready, tag, plan.notes)
+        if ready or not s.humans() or "status" not in lg.context.get("files", {}):
+            self.waiting.pop(game_id, None)
+        else:
+            self.waiting[game_id] = (lg.context["files"]["status"]["url"], s.humans())
         mem.save(path)
 
     # ------------------------------------------------------------------ pieces
@@ -202,25 +227,28 @@ class DiploBot:
             text, proposals = nego.compose_opening(c, rel, plan)
             if not text:
                 continue
+            if not self._send_raw(s, mem, c, text, tag):
+                continue
             mem.pending[str(c)] = {"turn": s.turn, "text": text, "proposals": [
                 {"type": p.type, "territories": p.territories, "against": p.against} for p in proposals]}
-            self._send_raw(s, mem, c, text, tag)
+            mem.note_offers(c, [k for p in proposals for k in offer_keys(p.type, p.territories, p.against)])
         return False   # proposals only become agreements once accepted, so the plan is unchanged
 
     def _send(self, lg: LoadedGame, mem: GameMemory, to: int, text: str, tag: str) -> None:
         self._send_raw(lg.state, mem, to, text, tag)
 
-    def _send_raw(self, s, mem: GameMemory, to: int, text: str, tag: str) -> None:
+    def _send_raw(self, s, mem: GameMemory, to: int, text: str, tag: str) -> bool:
         if not text:
-            return
+            return False
         try:
             self.client.send_message(s.game_id, s.me, to, text)
         except WebDipError as exc:
             self.log.warning("%s could not message %s: %s", tag, s.map.country_name(to), exc)
-            return
+            return False
         mem.sent_this_phase[str(to)] = mem.sent_this_phase.get(str(to), 0) + 1
         mem.add_message(to, s.map.country_name(s.me), text, s.turn)
         self.log.info("%s -> %s: %s", tag, s.map.country_name(to), text)
+        return True
 
     def _vote_draw(self, s, mem: GameMemory, tag: str) -> None:
         try:
@@ -234,6 +262,8 @@ class DiploBot:
         s = lg.state
         if s.phase != "Diplomacy" or not press_ok:
             return True
+        if s.humans_ready():
+            return True     # nobody left to negotiate with: don't keep the people waiting
         if now - mem.phase_started_at >= self.cfg.negotiation_seconds:
             return True
         if s.process_time and s.process_time - now < 2 * self.cfg.poll_seconds + 30:
@@ -308,4 +338,10 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
             b.poll_once()
         if once:
             break
-        time.sleep(max(1.0, cfg.poll_seconds - (time.monotonic() - start)))
+        if time.monotonic() - start >= cfg.poll_seconds:
+            time.sleep(1.0)
+        # until the next poll, keep an eye out for the humans readying up, so the bots can follow at once
+        while (left := cfg.poll_seconds - (time.monotonic() - start)) > 0:
+            time.sleep(min(left, cfg.ready_check_seconds))
+            for b in bots:
+                b.check_humans_ready()

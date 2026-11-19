@@ -44,7 +44,11 @@ def load_game(client: WebDipClient, game_id: int, messages_since: int | None = N
         messages_json = client.fetch_file(files["messages"])
     except Exception:  # global messages are a nicety; never fail a turn over them
         messages_json = {"messages": []}
-    state = GameState.build(gmap, game_json, ctx, history_json)
+    try:
+        status_json = client.fetch_file(files["status"])
+    except Exception:  # only used to ready up early when the humans are; the timer still covers it
+        status_json = {}
+    state = GameState.build(gmap, game_json, ctx, history_json, status_json)
     return LoadedGame(state=state, context=ctx, messages_json=messages_json)
 
 

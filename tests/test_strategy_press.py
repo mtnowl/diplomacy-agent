@@ -141,3 +141,47 @@ def test_planner_supports_an_attack_it_can_win(gmap, game_json):
             supported += 1
             assert sups[0].frm == moves[0].terr
     assert supported >= 8
+
+
+def test_abbreviations_are_spelled_out_for_the_model(gmap):
+    assert gmap.expand_abbreviations("ally with me, give me rum") == "ally with me, give me rum (Rumania)"
+    assert gmap.expand_abbreviations("A Mun - Bur, F Nth -> Hol") == \
+        "A Mun (Munich) - Bur (Burgundy), F Nth (North Sea) -> Hol (Holland)"
+    assert gmap.expand_abbreviations("let's ally against AUS") == "let's ally against AUS (Austria)"
+    assert gmap.expand_abbreviations("keep Burgundy empty") == "keep Burgundy empty"
+    # everyday words stay words unless they read as an order
+    assert gmap.expand_abbreviations("war with Austria, thanks bud, are you a bot?") == \
+        "war with Austria, thanks bud, are you a bot?"
+    assert gmap.expand_abbreviations("A Mos-War") == "A Mos (Moscow)-War (Warsaw)"
+    assert gmap.country_id("tur") == COUNTRIES["Turkey"]
+
+
+def test_regex_understands_abbreviations(gmap, game_json):
+    s = make_state(gmap, game_json, "Turkey")
+    dmz = next(x for x in regex_interpret(s, "stay out of arm and sev please") if x.type == "dmz")
+    assert sorted(gmap.name(t) for t in dmz.territories) == ["Armenia", "Sevastopol"]
+    sup = next(x for x in regex_interpret(s, "support A Bud - Rum?") if x.type == "support_request")
+    assert (gmap.name(sup.frm), gmap.name(sup.to)) == ("Budapest", "Rumania")
+    ally = next(x for x in regex_interpret(s, "ally with me against aus") if x.type == "alliance")
+    assert ally.against == COUNTRIES["Austria"]
+
+
+def test_model_sees_spelled_out_abbreviations(gmap, game_json):
+    class Recorder:
+        def __init__(self):
+            self.prompts = []
+
+        def chat_json(self, messages, **kw):
+            self.prompts.append(messages[-1]["content"])
+            return {"summary": "", "proposals": []}
+
+        def chat(self, messages, **kw):
+            self.prompts.append(messages[-1]["content"])
+            return "ok"
+
+    s = make_state(gmap, game_json, "Turkey")
+    llm = Recorder()
+    nego = Negotiator(llm, s, GameMemory(game_id=1, country=COUNTRIES["Turkey"]))
+    interp = nego.interpret(COUNTRIES["Russia"], "ally with me, give me rum")
+    nego.compose_reply(COUNTRIES["Russia"], "ally with me, give me rum", nego.decide(COUNTRIES["Russia"], interp, None))
+    assert all("give me rum (Rumania)" in p for p in llm.prompts) and len(llm.prompts) == 2
