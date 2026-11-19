@@ -3,8 +3,8 @@
 Each unit's options come from orders.py. Moves are scored by how close they bring us to supply centres we don't own
 (weighted up in autumn, when centres change hands), holds by whether they protect a centre, and the best
 non-conflicting set is picked greedily. Spare units then support contested moves or threatened holds. Agreements made
-in press shape the scores: we don't walk into a partner's units, centres or demilitarised zones, and supports we
-promised are given first.
+in press shape the scores: we don't walk into a partner's units, centres or demilitarised zones, and moves, holds
+and supports we promised are given first.
 """
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ class Relations:
     # (country we promised, from parent id, to parent id or None for a support hold)
     offered_supports: list[tuple[int, int, int]] = field(default_factory=list)
     # (country that offered, from parent id of our unit, to parent id): they said they'd support this move of ours
+    promised_orders: list[tuple[int, int, int | None]] = field(default_factory=list)
+    # (country we promised, parent id of our unit, parent id to move to or None to hold): orders they asked for
     target: int | None = None                             # the power we're currently pressing against
 
     def friendly(self, country: int) -> bool:
@@ -102,6 +104,8 @@ class Planner:
                 score += 6.0 + 2.0 * s.is_fall
             if here_is_sc and here_owner != s.me and s.is_fall:
                 score += 2.5 * self.sc_value(here) + 4.0   # sit on it so it becomes ours
+            if here in self.rel.dmz:
+                score -= 30.0         # we agreed to keep this space empty: move out
             return score + (self._jitter() if jitter else 0.0)
 
         if order.type != "Move":
@@ -158,14 +162,14 @@ class Planner:
             best = max(best, strength)
         return best
 
-    def _add_supports(self, units, options, assigned, claimed, notes) -> None:
+    def _add_supports(self, units, options, assigned, claimed, notes, fixed=frozenset()) -> None:
         s, m = self.s, self.m
 
         def vacating(u: Unit) -> bool:
             here = m.parent(u.terr)
             return any(v is not u and x.type == "Move" and m.parent(x.to) == here for v, x in assigned.items())
 
-        committed: set[Unit] = set()      # movers in a backed attack, and their supporters
+        committed: set[Unit] = set(fixed)  # promised orders, movers in a backed attack, and their supporters
 
         def cost(u: Unit) -> float | None:
             """What u gives up by supporting instead of doing its current order (None: it can't)."""
@@ -252,8 +256,23 @@ class Planner:
         options = {u: unit_options(s, u) for u in units}
         assigned: dict[Unit, Order] = {}
         notes: list[str] = []
+        claimed: set[int] = set()
 
-        # 1. Supports we promised come first
+        # 1. Moves, holds and supports we promised come first
+        for country, frm, to in self.rel.promised_orders:
+            u = next((u for u in units if m.parent(u.terr) == frm and u not in assigned), None)
+            if u is None:
+                continue
+            if to is None:
+                match = Order("Hold", terr=u.terr, unit_type=u.type, country=u.country)
+            else:
+                match = min((o for o in options[u] if o.type == "Move" and m.parent(o.to) == to),
+                            key=lambda o: o.via_convoy, default=None)
+            if match:
+                assigned[u] = match
+                claimed.add(frm if to is None else to)
+                notes.append(f"doing as {m.country_name(country)} asked: {match.describe(s)}")
+        fixed = set(assigned)
         for country, frm, to in self.rel.promised_supports:
             for u in units:
                 if u in assigned:
@@ -275,7 +294,6 @@ class Planner:
                 if o.type in ("Hold", "Move"):
                     scored.append((self._score(u, o), u, o))
         scored.sort(key=lambda x: -x[0])
-        claimed: set[int] = set()
         for _, u, o in scored:
             if u in assigned:
                 continue
@@ -297,7 +315,7 @@ class Planner:
             assigned.setdefault(u, Order("Hold", terr=u.terr, unit_type=u.type, country=u.country))
 
         # 3. Supports: back attacks that face resistance, then defend threatened centres
-        self._add_supports(units, options, assigned, claimed, notes)
+        self._add_supports(units, options, assigned, claimed, notes, fixed)
 
         # 4. Convoys: a convoyed move needs every fleet on its path ordered to convoy
         for u, o in list(assigned.items()):

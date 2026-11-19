@@ -8,7 +8,7 @@ poll_seconds = 15
 # How long bots negotiate in a movement phase before marking their orders ready. Orders are saved
 # (but not ready) from the first poll, so a bot never misses a deadline while talking.
 negotiation_seconds = 120
-# Messages a bot sends to any one country per phase, so two bots can't chat forever
+# Messages a bot sends to any one player per phase. Bots only ever talk to human players, never to each other.
 max_replies_per_phase = 4
 # Conversations a bot starts per movement phase (two more in the first spring)
 max_openers_per_phase = 3
@@ -27,6 +27,8 @@ temperature = 0.7
 timeout = 180
 
 # One [[bots]] entry per webDiplomacy account the bot plays. The API key goes in wD_ApiKeys.
+# persona: a preset name ("obedient": agrees to anything a human player asks, as far as the rules allow), or a
+# sentence describing the bot's voice, which negotiates the standard way. `voice` overrides a preset's voice.
 [[bots]]
 name = "dipgpt1"
 api_key = "REPLACE_ME"
@@ -35,4 +37,4 @@ persona = "a warm, plain-spoken diplomat who values long-term partnerships and k
 [[bots]]
 name = "dipgpt2"
 api_key = "REPLACE_ME"
-persona = "a blunt, practical general who respects strength and dislikes waffle"
+persona = "obedient"

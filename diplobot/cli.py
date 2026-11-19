@@ -35,7 +35,7 @@ def write_config(path: Path, cfg: Config, tester: dict | None = None) -> None:
     ]
     for b in cfg.bots:
         lines += ["", "[[bots]]", f"name = {_toml_str(b.name)}", f"api_key = {_toml_str(b.api_key)}",
-                  f"persona = {_toml_str(b.persona)}"]
+                  f"persona = {_toml_str(b.persona)}"] + ([f"voice = {_toml_str(b.voice)}"] if b.voice else [])
     if tester:
         lines += ["", "# A non-bot account for talking to the bots from the command line (`diplobot say`)",
                   "[tester]", f"name = {_toml_str(tester['username'])}", f"api_key = {_toml_str(tester['apiKey'])}"]

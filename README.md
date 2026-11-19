@@ -1,7 +1,7 @@
 # diplobot: a full-press Diplomacy bot for webDiplomacy
 
 diplobot plays full-press Diplomacy on a webDiplomacy server, including a local docker install. It negotiates with
-other players in natural language using a language model that runs on your own machine (Ollama, llama.cpp,
+human players in natural language using a language model that runs on your own machine (Ollama, llama.cpp,
 LM Studio or anything else with an OpenAI-compatible API), and it always submits legal orders.
 
 It is not a strong player. It knows the rules, plays sensible heuristic moves, makes and keeps agreements, and
@@ -104,7 +104,7 @@ Then log on at http://localhost:43000 and create the game on http://localhost:43
 needs a place in the bot game queue: follow the page's "join the queue" link), or have diplobot create it:
 `.venv/bin/python -m diplobot local create-game --bots 6 --human me --phase-minutes 1440`.
 
-To watch bots play each other: `local setup --bots 7`, then `local create-game --bots 7 --phase-minutes 60`.
+To watch bots play each other (with no press: bots only talk to humans): `local setup --bots 7`, then `local create-game --bots 7 --phase-minutes 60`.
 
 ## Using it with any webDiplomacy server
 
@@ -132,9 +132,17 @@ See `config.example.toml`. The main knobs:
 
 - `negotiation_seconds`: how long bots talk before readying their movement orders (orders are saved from the
   first poll, so nothing is missed if the deadline comes first).
-- `max_replies_per_phase` / `max_openers_per_phase`: message limits, so bots don't flood you or each other.
+- `max_replies_per_phase` / `max_openers_per_phase`: message limits, so bots don't flood you.
 - `[llm]`: model server and model. `enabled = false` or `--no-llm` plays with template messages.
-- `[[bots]] persona`: a sentence describing each bot's diplomatic style.
+- `[[bots]] persona`: a preset name, or a sentence describing the bot's voice (which plays the standard way: every
+  proposal weighed on its merits). `voice` optionally overrides a preset's default voice. Presets:
+
+  | Preset | Behaviour |
+  | --- | --- |
+  | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, moving or holding its own units, draws. Forgives betrayals when asked for peace again. Refuses only what the rules make impossible, and says why. |
+
+Bots only negotiate with human players: they never message other bots and ignore messages from them, so in an
+all-bot game there is no press at all.
 
 ## Development
 

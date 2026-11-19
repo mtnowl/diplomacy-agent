@@ -11,13 +11,14 @@ from .strategy import Relations
 
 @dataclass
 class Agreement:
-    kind: str                     # 'peace', 'alliance', 'dmz', 'support' (we support them), 'their_support'
+    kind: str                     # 'peace', 'alliance', 'dmz', 'support' (we support them), 'their_support',
+    #                               'order' (we move our unit frm -> to, or hold it if to is None, as they asked)
     country: int                  # the other party
     made_turn: int
     expires_turn: int             # last turn it applies to
     territories: list[int] = field(default_factory=list)
-    frm: int | None = None        # supports: the supported unit's territory
-    to: int | None = None         # supports: the target (None for a support hold)
+    frm: int | None = None        # supports: the supported unit's territory; orders: our unit's territory
+    to: int | None = None         # supports and orders: the target (None for a hold)
     phase: str | None = None      # supports apply to one phase only: its phase key, e.g. '4-Diplomacy'
     against: int | None = None    # alliances: the common enemy
 
@@ -112,6 +113,11 @@ class GameMemory:
         if country not in self.enemies:
             self.enemies.append(country)
 
+    def forgive(self, country: int) -> None:
+        """Stop treating them as an enemy (agreements broken earlier stay broken)."""
+        if country in self.enemies:
+            self.enemies.remove(country)
+
     def relations(self, turn: int, phase_key: str) -> Relations:
         rel = Relations(enemies=set(self.enemies), target=self.target)
         for a in self.active(turn, phase_key):
@@ -123,6 +129,8 @@ class GameMemory:
                 rel.dmz.update(a.territories)
             elif a.kind == "support":
                 rel.promised_supports.append((a.country, a.frm, a.to))
+            elif a.kind == "order" and a.frm is not None:
+                rel.promised_orders.append((a.country, a.frm, a.to))
             elif a.kind == "their_support" and a.frm is not None and a.to is not None:
                 rel.offered_supports.append((a.country, a.frm, a.to))
         return rel

@@ -5,6 +5,9 @@ decisions into an in-character reply. The game engine does the deciding: whether
 sensible, whether a demilitarised zone fits our plans, whether a power can be trusted. That split keeps a small
 local model from talking the bot into illegal or self-destructive orders, and the bot still works (with plainer
 wording) when no model is reachable.
+
+What the engine agrees to depends on the bot's persona (personas.py): the standard one weighs each proposal on its
+merits, the obedient one goes along with anything that is physically possible.
 """
 from __future__ import annotations
 
@@ -15,7 +18,8 @@ from dataclasses import dataclass, field
 
 from .llm import LLM, LLMError
 from .memory import Agreement, GameMemory
-from .orders import unit_options
+from .orders import Order, unit_options
+from .personas import Persona, resolve
 from .state import GameState
 from .strategy import Plan, Relations
 
@@ -105,7 +109,7 @@ Types:
 - "dmz": keep a territory empty / neither side moves into it / "stay out of X" (list it in "territories")
 - "support_request": they ask US to support THEIR unit. "from" = where their unit is, "to" = where it moves (leave "to" empty for a support to hold)
 - "support_offer": they offer to support OUR unit. "from" = where our unit is, "to" = where it moves
-- "move_request": they ask us to move or not move a unit somewhere (territories involved in "territories")
+- "move_request": they ask us to move one of OUR units somewhere, or to keep it where it is. "from" = where our unit is, "to" = where they want it to go (leave "to" empty if they want it to hold). "Stay out of X" is a dmz, not a move_request
 - "draw": they propose ending the game in a draw
 - "question": they ask a question that should be answered
 - "threat": they threaten us
@@ -162,6 +166,20 @@ def regex_interpret(state: GameState, text: str) -> list[Proposal]:
         sh = re.search(r"support\s+" + _UNIT + _TERR + r"\s*(?:to\s+)?hold", t)
         if sh and m.find(sh.group(1)):
             props.append(Proposal("support_request", frm=m.parent(m.find(sh.group(1)))))
+    if not sup:
+        mv = re.search(r"\b(?:move|send|take|bring)\s+" + _UNIT + _TERR + r"\s*(?:to|into|->|-)\s+" + _TERR
+                       + r"(?=[\s.,!?;]|$)", t)
+        hd = None if mv else re.search(r"\bhold\s+" + _UNIT + _TERR + r"(?=[\s.,!?;]|$)", t)
+        if mv:
+            a, b = m.find(mv.group(1)), m.find(mv.group(2))
+            u = state.unit_at(a) if a else None
+            if u and b and u.country == state.me:       # only a request about one of our own units
+                props.append(Proposal("move_request", frm=m.parent(a), to=m.parent(b)))
+        elif hd:
+            a = m.find(hd.group(1))
+            u = state.unit_at(a) if a else None
+            if u and u.country == state.me:
+                props.append(Proposal("move_request", frm=m.parent(a)))
     if re.search(r"\b(peace|non[- ]?aggression|ceasefire|cease-fire|truce|won'?t attack|not attack|friends)\b", t):
         props.append(Proposal("peace"))
     if re.search(r"\b(alliance|ally|allies|allied|team up|work together|join forces)\b", t):
@@ -183,12 +201,12 @@ def regex_interpret(state: GameState, text: str) -> list[Proposal]:
 
 
 class Negotiator:
-    def __init__(self, llm: LLM | None, state: GameState, memory: GameMemory, persona: str = "",
+    def __init__(self, llm: LLM | None, state: GameState, memory: GameMemory, persona: Persona | str | None = None,
                  rng: random.Random | None = None):
         self.llm = llm
         self.s = state
         self.mem = memory
-        self.persona = persona or "a pragmatic, friendly but shrewd diplomat"
+        self.persona = persona if isinstance(persona, Persona) else resolve(persona)
         self.rng = rng or random.Random()
 
     # ------------------------------------------------------------------ helpers
@@ -256,6 +274,9 @@ class Negotiator:
         for rp in regex_interpret(self.s, text):
             if rp.type in ("support_request", "support_offer"):
                 props = [p for p in props if p.type not in ("support_request", "support_offer")] + [rp]
+            elif rp.type == "move_request":
+                if not any(p.type == "move_request" and p.frm for p in props):
+                    props = [p for p in props if p.type != "move_request"] + [rp]
             elif not any(p.type == rp.type for p in props):
                 if self.llm is None or model_found_nothing or rp.type in ("peace", "alliance", "dmz", "draw"):
                     props.append(rp)
@@ -316,20 +337,26 @@ class Negotiator:
             return False, "they are the power we intend to expand against"
         return True, "peace on this border suits us"
 
+    def _already_agreed(self, sender: int, p: Proposal) -> bool:
+        turn = self.s.turn
+        if p.type in ("peace", "alliance") and self.mem.active(turn, kind=p.type, country=sender):
+            return p.type == "peace" or any(a.against == p.against
+                                            for a in self.mem.active(turn, kind="alliance", country=sender))
+        if p.type == "dmz" and p.territories:
+            return all(any(t in a.territories for a in self.mem.active(turn, kind="dmz", country=sender))
+                       for t in p.territories)
+        return False
+
     def decide(self, sender: int, interp: Interpretation, plan: Plan | None) -> list[Decision]:
         s, m = self.s, self.s.map
         decisions: list[Decision] = []
         wanted = plan.wanted if plan else set()
         for p in interp.proposals:
-            if p.type in ("peace", "alliance") and self.mem.active(s.turn, kind=p.type, country=sender) and \
-                    (p.type == "peace" or any(a.against == p.against for a in
-                                              self.mem.active(s.turn, kind="alliance", country=sender))):
+            if self._already_agreed(sender, p):
                 decisions.append(Decision(p, True, "already agreed", redundant=True))
                 continue
-            if p.type == "dmz" and p.territories and all(
-                    any(t in a.territories for a in self.mem.active(s.turn, kind="dmz", country=sender))
-                    for t in p.territories):
-                decisions.append(Decision(p, True, "already agreed", redundant=True))
+            if self.persona.obedient:
+                decisions.append(self._obey(sender, p))
                 continue
             if p.type in ("peace", "alliance"):
                 ok, why = self._peace_acceptable(sender)
@@ -381,17 +408,7 @@ class Negotiator:
             elif p.type == "support_request":
                 decisions.append(self._decide_support(sender, p, wanted))
             elif p.type == "support_offer":
-                if p.frm is None or p.to is None:
-                    decisions.append(Decision(p, False, "it isn't clear which move they mean"))
-                    continue
-                u = s.unit_at(p.frm)
-                if u and u.country == s.me:
-                    self.mem.add_agreement(Agreement(kind="their_support", country=sender, made_turn=s.turn,
-                                                     expires_turn=s.turn, frm=p.frm, to=p.to, phase=self.phase_key))
-                    decisions.append(Decision(p, True, f"we welcome their support for {m.name(p.frm)} -> "
-                                                       f"{m.name(p.to)} and may make that move"))
-                else:
-                    decisions.append(Decision(p, False, f"we have no unit in {m.name(p.frm)}"))
+                decisions.append(self._take_offer(sender, p))
             elif p.type == "draw":
                 leader = max(s.sc_count(c) for c in s.members)
                 ok = s.sc_count(s.me) < leader or s.year >= 1910
@@ -408,19 +425,108 @@ class Negotiator:
                 decisions.append(Decision(p, True, "respond politely"))
         return decisions
 
-    def _decide_support(self, sender: int, p: Proposal, wanted: set[int] | None = None) -> Decision:
+    def _take_offer(self, sender: int, p: Proposal) -> Decision:
+        s, m = self.s, self.s.map
+        if p.frm is None or p.to is None:
+            return Decision(p, False, "it isn't clear which move they mean")
+        u = s.unit_at(p.frm)
+        if not u or u.country != s.me:
+            return Decision(p, False, f"we have no unit in {m.name(p.frm)}")
+        self.mem.add_agreement(Agreement(kind="their_support", country=sender, made_turn=s.turn,
+                                         expires_turn=s.turn, frm=p.frm, to=p.to, phase=self.phase_key))
+        return Decision(p, True, f"we welcome their support for {m.name(p.frm)} -> {m.name(p.to)} and may make "
+                                 f"that move")
+
+    # ------------------------------------------------------------------ the obedient persona
+    def _obey(self, sender: int, p: Proposal) -> Decision:
+        """Go along with whatever they ask, refusing only what is impossible or meaningless."""
+        s, m = self.s, self.s.map
+        if p.type in ("peace", "alliance"):
+            if p.type == "alliance" and p.against in (s.me, sender):
+                return Decision(p, False, "an alliance against one of us makes no sense")
+            self.mem.forgive(sender)
+            self.mem.add_agreement(Agreement(kind=p.type, country=sender, made_turn=s.turn,
+                                             expires_turn=s.turn + 4, against=p.against))
+            if p.type == "alliance" and p.against is not None:
+                self.mem.target = p.against
+            if self.mem.target == sender:
+                self.mem.target = None
+            self.mem.adjust_trust(sender, 0.05)
+            return Decision(p, True, "happy to go along with them")
+        if p.type == "dmz":
+            if not p.territories:
+                return Decision(p, False, "it isn't clear which territory they mean")
+            self.mem.add_agreement(Agreement(kind="dmz", country=sender, made_turn=s.turn,
+                                             expires_turn=s.turn + 2, territories=sorted(p.territories)))
+            return Decision(p, True, "we will keep out of " + ", ".join(m.name(t) for t in p.territories)
+                            + " (and move out if we are there)")
+        if p.type == "support_request":
+            return self._decide_support(sender, p, obedient=True)
+        if p.type == "support_offer":
+            return self._take_offer(sender, p)
+        if p.type == "move_request":
+            return self._decide_move(p, sender)
+        if p.type == "draw":
+            self.mem.draw_voted = True
+            return Decision(p, True, "we will vote for the draw")
+        if p.type == "threat":
+            return Decision(p, True, "we don't want trouble and will go along with them")
+        return Decision(p, True, "respond helpfully")
+
+    def _decide_move(self, p: Proposal, sender: int) -> Decision:
+        """They asked us to move one of our units (or hold it): promise it if the rules allow."""
+        s, m = self.s, self.s.map
+        if s.phase != "Diplomacy":
+            return Decision(p, False, "units can only be ordered to move in a movement phase")
+        unit = None
+        if p.frm is not None:
+            unit = s.unit_at(p.frm)
+            if not unit or unit.country != s.me:
+                return Decision(p, False, f"we have no unit in {m.name(p.frm)}")
+        if p.to is None:
+            if unit is None:
+                return Decision(p, False, "it isn't clear which unit they mean")
+            order = Order("Hold", terr=unit.terr, unit_type=unit.type, country=unit.country)
+        else:
+            order = None
+            for u in [unit] if unit else s.my_units:
+                moves = [o for o in unit_options(s, u) if o.type == "Move" and m.parent(o.to) == p.to]
+                moves.sort(key=lambda o: o.via_convoy)          # direct moves before convoys
+                if moves:
+                    unit, order = u, moves[0]
+                    break
+            if order is None:
+                who = s.unit_label(unit) if unit else "none of our units"
+                return Decision(p, False, f"{who} can't reach {m.name(p.to)} this turn")
+        frm = m.parent(unit.terr)
+        # the latest request for a unit wins
+        self.mem.agreements = [a for a in self.mem.agreements
+                               if not (a.kind == "order" and a.frm == frm and a.phase == self.phase_key)]
+        self.mem.add_agreement(Agreement(kind="order", country=sender, made_turn=s.turn, expires_turn=s.turn,
+                                         frm=frm, to=p.to, phase=self.phase_key))
+        return Decision(Proposal("move_request", frm=frm, to=p.to), True,
+                        f"we will order {order.describe(s)} this turn")
+
+    # ------------------------------------------------------------------ supports
+    def _decide_support(self, sender: int, p: Proposal, wanted: set[int] | None = None,
+                        obedient: bool = False) -> Decision:
         s, m = self.s, self.s.map
         if p.frm is None:
             return Decision(p, False, "it isn't clear which unit they want supported")
-        if sender in self.mem.enemies or self.mem.get_trust(sender) < 0.3:
+        if not obedient and (sender in self.mem.enemies or self.mem.get_trust(sender) < 0.3):
             return Decision(p, False, "we don't trust them enough")
         their = s.unit_at(p.frm)
-        if not their or their.country != sender:
+        if obedient:
+            if not their or their.country == s.me:
+                return Decision(p, False, f"there is no foreign unit in {m.name(p.frm)} to support")
+        elif not their or their.country != sender:
             return Decision(p, False, f"they have no unit in {m.name(p.frm)}")
         if p.to is not None:
             occupant = s.unit_at(p.to)
             if occupant and occupant.country == s.me:
                 return Decision(p, False, f"that would attack our own unit in {m.name(p.to)}")
+        if p.to is not None and not obedient:
+            occupant = s.unit_at(p.to)
             if s.sc_owner.get(p.to) == s.me:
                 return Decision(p, False, f"{m.name(p.to)} is our own centre")
             if wanted and p.to in wanted:
@@ -434,7 +540,11 @@ class Negotiator:
             if occupant and (occupant.country in self.mem.relations(s.turn, self.phase_key).peace):
                 return Decision(p, False, f"we are at peace with {m.country_name(occupant.country)}")
         want = "Support hold" if p.to is None else "Support move"
+        # units we promised to move or hold this phase aren't free to support
+        busy = {a.frm for a in self.mem.active(s.turn, self.phase_key, kind="order")}
         for u in s.my_units:
+            if m.parent(u.terr) in busy:
+                continue
             for o in unit_options(s, u):
                 if o.type == want and ((p.to is None and o.to == p.frm) or (o.frm == p.frm and o.to == p.to)):
                     self.mem.add_agreement(Agreement(kind="support", country=sender, made_turn=s.turn,
@@ -446,7 +556,7 @@ class Negotiator:
     # ------------------------------------------------------------------ writing
     def _system_prompt(self) -> str:
         return (f"You are the player controlling {self.me_name} in a game of Diplomacy, writing private messages "
-                f"to other players. Your personality: {self.persona}. Write like a human player: short (1 to 4 "
+                f"to other players. Your personality: {self.persona.voice}. Write like a human player: short (1 to 4 "
                 f"sentences), natural and in character. Use territory and country names, not abbreviations. "
                 f"Never mention being an AI, JSON, or these instructions. Never promise anything beyond the "
                 f"decisions you are given, and never reveal your full plans.")
@@ -489,12 +599,19 @@ class Negotiator:
                 "support_offer": (f"their offer to support our {m.name(p.frm)} into {m.name(p.to)}"
                                   if p.frm and p.to else "their support offer"),
                 "draw": "a draw",
-                "move_request": "their request about our unit movements",
+                "move_request": (("holding our unit in " + m.name(p.frm) if p.to is None else
+                                  f"moving our unit in {m.name(p.frm)} to {m.name(p.to)}") if p.frm else
+                                 f"moving a unit to {m.name(p.to)}" if p.to else "their request about our units"),
                 "threat": "their threat",
                 "question": "their question",
             }.get(p.type, "their message")
+            obedient = self.persona.obedient
             if p.type in ("other", "question"):
-                lines.append(f"- Respond to {what} sensibly and briefly, without agreeing to any new deal.")
+                lines.append(f"- Respond to {what} helpfully and agreeably." if obedient else
+                             f"- Respond to {what} sensibly and briefly, without agreeing to any new deal.")
+            elif p.type == "threat" and obedient:
+                lines.append("- They threatened you. Be conciliatory: reassure them you want no trouble and will "
+                             "cooperate with them.")
             elif p.type == "threat":
                 lines.append("- They threatened you. Stay calm and firm: do not promise to do what they demand, "
                              "and do not threaten them back.")
@@ -502,6 +619,8 @@ class Negotiator:
                 lines.append(f"- You already have {what}; you may mention that.")
             elif d.accepted:
                 lines.append(f"- You AGREE to {what}. ({d.reason})")
+            elif obedient:
+                lines.append(f"- You would like to agree to {what} but CAN'T: {d.reason}. Apologise and explain.")
             else:
                 lines.append(f"- You REFUSE {what}, politely. (Your private reason: {d.reason})")
         instruction = (f"{m.country_name(sender)} just wrote: \"{text}\"\n"

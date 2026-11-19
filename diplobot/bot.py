@@ -78,7 +78,7 @@ class DiploBot:
             self.log.info("%s new phase", tag)
 
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
-        nego = Negotiator(self.llm, s, mem, persona=self.account.persona,
+        nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
                           rng=random.Random(hash((game_id, s.me, phase_key))))
 
         self._review_last_turn(lg, mem, nego, tag, press_ok)
@@ -133,7 +133,7 @@ class DiploBot:
             mem.break_with(country)
             mem.adjust_trust(country, -0.4)
             mem.target = country
-            if press_ok:
+            if press_ok and not _is_bot(s, country):
                 self._send(lg, mem, country, nego.compose_betrayal(country, events), tag)
 
     def _handle_messages(self, lg: LoadedGame, mem: GameMemory, nego: Negotiator, plan, tag: str) -> bool:
@@ -148,6 +148,8 @@ class DiploBot:
             sender, to = msg.get("fromCountryID"), msg.get("toCountryID")
             if to != s.me or sender in (0, s.me, None) or sender not in s.members:
                 continue
+            if _is_bot(s, sender):
+                continue            # bots don't negotiate with other bots
             text = clean_text(msg.get("message", ""))
             if not text:
                 continue
@@ -167,13 +169,7 @@ class DiploBot:
                           f" | decided: {summary}" if summary else "",
                           f" | agreed to our proposal: {', '.join(settled)}" if settled else "")
             substantive = [d for d in decisions if not d.redundant and d.proposal.type != "other"]
-            human = not s.members[sender].is_bot
-            if human:
-                if not (interp.needs_reply or substantive or settled):
-                    continue
-            elif not substantive and not (interp.needs_reply and any(d.proposal.type == "other"
-                                                                     for d in decisions)):
-                # a bot's acknowledgement, or a repeat of something already agreed: no need to answer
+            if not (interp.needs_reply or substantive or settled):
                 continue
             if repeat:
                 self.log.info("%s    (same message as before; not answering again)", tag)
@@ -190,9 +186,9 @@ class DiploBot:
         candidates = [c for c in s.neighbours_of(s.me) if c in s.members]
         if s.turn == 0:
             candidates = [c for c in s.members if c != s.me]   # say hello to everyone in the first spring
-        # not to enemies, and not where a conversation is already going this phase
-        candidates = [c for c in candidates if c not in mem.enemies and s.members[c].status == "Playing"
-                      and not mem.sent_this_phase.get(str(c))]
+        # only to human players, not to enemies, and not where a conversation is already going this phase
+        candidates = [c for c in candidates if not _is_bot(s, c) and c not in mem.enemies
+                      and s.members[c].status == "Playing" and not mem.sent_this_phase.get(str(c))]
         # in autumn only talk to those we have nothing with yet
         if s.is_fall:
             candidates = [c for c in candidates if not mem.active(s.turn, kind="peace", country=c)
@@ -277,6 +273,11 @@ class DiploBot:
         if ("Ready" in status) != ready:
             return False
         return all(o.type == "Wait" or any(_same(o, r) for r in server) for o in orders)
+
+
+def _is_bot(s, country: int) -> bool:
+    member = s.members.get(country)
+    return bool(member and member.is_bot)
 
 
 def _same(o: Order, r: dict) -> bool:

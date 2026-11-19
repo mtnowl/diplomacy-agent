@@ -6,6 +6,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .personas import Persona, resolve
+
 DEFAULT_PERSONAS = [
     "a warm, plain-spoken diplomat who values long-term partnerships and keeps their word",
     "a cautious, polite strategist who prefers clear, concrete agreements",
@@ -31,7 +33,11 @@ class LLMConfig:
 class BotConfig:
     name: str
     api_key: str
-    persona: str = ""
+    persona: str = ""       # a preset name (see personas.py, e.g. "obedient") or a sentence describing the voice
+    voice: str = ""         # optional: overrides a preset's default voice
+
+    def resolved_persona(self) -> Persona:
+        return resolve(self.persona, self.voice or None)
 
 
 @dataclass
@@ -40,7 +46,7 @@ class Config:
     data_dir: Path = Path(".diplobot")
     poll_seconds: float = 15.0
     negotiation_seconds: float = 120.0     # how long to talk before marking orders ready in a movement phase
-    max_replies_per_phase: int = 4         # per correspondent, so two bots can't chat forever
+    max_replies_per_phase: int = 4         # per correspondent, so a bot doesn't flood a player
     max_openers_per_phase: int = 3         # conversations a bot starts in a movement phase
     llm: LLMConfig = field(default_factory=LLMConfig)
     bots: list[BotConfig] = field(default_factory=list)
@@ -67,7 +73,8 @@ class Config:
                 setattr(cfg.llm, key, llm[key])
         for i, b in enumerate(data.get("bots", [])):
             cfg.bots.append(BotConfig(name=b.get("name", f"bot{i + 1}"), api_key=b["api_key"],
-                                      persona=b.get("persona") or DEFAULT_PERSONAS[i % len(DEFAULT_PERSONAS)]))
+                                      persona=b.get("persona") or DEFAULT_PERSONAS[i % len(DEFAULT_PERSONAS)],
+                                      voice=b.get("voice", "")))
         # environment overrides, handy for one-off runs
         cfg.server_url = os.environ.get("DIPLOBOT_SERVER_URL", cfg.server_url)
         cfg.llm.base_url = os.environ.get("DIPLOBOT_LLM_URL", cfg.llm.base_url)
