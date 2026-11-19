@@ -1,0 +1,428 @@
+"""A simple heuristic planner. Not strong, but sensible, and it never produces an illegal order.
+
+Each unit's options come from orders.py. Moves are scored by how close they bring us to supply centres we don't own
+(weighted up in autumn, when centres change hands), holds by whether they protect a centre, and the best
+non-conflicting set is picked greedily. Spare units then support contested moves or threatened holds. Agreements made
+in press shape the scores: we don't walk into a partner's units, centres or demilitarised zones, and supports we
+promised are given first.
+"""
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass, field
+
+from .orders import (Order, build_count, build_options, build_sites, destroy_options, retreat_options,
+                     unit_options, wait_order)
+from .state import GameState, Unit
+
+
+@dataclass
+class Relations:
+    """What diplomacy has established, from our side, for the phase being planned."""
+    peace: set[int] = field(default_factory=set)          # countries we've agreed not to attack
+    allies: set[int] = field(default_factory=set)         # countries we're actively working with
+    enemies: set[int] = field(default_factory=set)        # countries that attacked or betrayed us
+    dmz: set[int] = field(default_factory=set)            # parent territory ids we agreed to keep out of
+    promised_supports: list[tuple[int, int, int | None]] = field(default_factory=list)
+    # (country we promised, from parent id, to parent id or None for a support hold)
+    offered_supports: list[tuple[int, int, int]] = field(default_factory=list)
+    # (country that offered, from parent id of our unit, to parent id): they said they'd support this move of ours
+    target: int | None = None                             # the power we're currently pressing against
+
+    def friendly(self, country: int) -> bool:
+        return country in self.peace or country in self.allies
+
+
+@dataclass
+class Plan:
+    orders: list[Order]
+    notes: list[str] = field(default_factory=list)       # human-readable reasons, for logs and the LLM
+    wanted: set[int] = field(default_factory=set)        # parent ids we're moving into or would like to
+
+
+class Planner:
+    def __init__(self, state: GameState, relations: Relations | None = None, seed: int | None = None,
+                 noise: float = 0.6):
+        self.s = state
+        self.m = state.map
+        self.rel = relations or Relations()
+        self.rng = random.Random(seed)
+        self.noise = noise
+
+    # ------------------------------------------------------------------ valuations
+    def sc_value(self, p: int) -> float:
+        if not self.m.terr[p].supply:
+            return 0.0
+        owner = self.s.sc_owner.get(p)
+        if owner == self.s.me:
+            return 0.0
+        if owner is None:
+            return 10.0
+        if self.rel.friendly(owner):
+            return 0.5
+        v = 7.0
+        if owner in self.rel.enemies or owner == self.rel.target:
+            v += 3.0
+        return v
+
+    def proximity(self, unit_type: str, terr: int) -> float:
+        """How promising a position is: nearby centres we want, discounted by distance."""
+        total = 0.0
+        for p, d in self.m.distances(unit_type, terr).items():
+            if d > 4:
+                continue
+            v = self.sc_value(p)
+            if v and p not in self.rel.dmz:
+                total += v * (0.45 ** d)
+        return total
+
+    def threats(self, p: int) -> list[Unit]:
+        """Foreign, non-friendly units that could move into p next turn."""
+        out = []
+        for u in self.s.units:
+            if u.retreating or u.country == self.s.me or self.rel.friendly(u.country):
+                continue
+            if any(self.m.parent(t) == p for t in self.m.move_targets(u.type, u.terr)):
+                out.append(u)
+        return out
+
+    def _jitter(self) -> float:
+        return self.rng.uniform(0, self.noise)
+
+    # ------------------------------------------------------------------ movement
+    def _score(self, unit: Unit, order: Order, jitter: bool = True) -> float:
+        s, m = self.s, self.m
+        here = m.parent(unit.terr)
+        here_is_sc = m.terr[here].supply
+        here_owner = s.sc_owner.get(here)
+
+        if order.type == "Hold":
+            score = 0.3 * self.proximity(unit.type, unit.terr)
+            if here_is_sc and here_owner == s.me and self.threats(here):
+                score += 6.0 + 2.0 * s.is_fall
+            if here_is_sc and here_owner != s.me and s.is_fall:
+                score += 2.5 * self.sc_value(here) + 4.0   # sit on it so it becomes ours
+            return score + (self._jitter() if jitter else 0.0)
+
+        if order.type != "Move":
+            return -1.0
+
+        p = m.parent(order.to)
+        score = self.proximity(unit.type, order.to)
+        score += self.sc_value(p) * (1.6 if s.is_fall else 0.9)
+        if order.via_convoy:
+            score -= 1.5
+        occupant = s.unit_at(p)
+        offered = any(frm == here and to == p for _, frm, to in self.rel.offered_supports)
+        if occupant and occupant.country != s.me:
+            if self.rel.friendly(occupant.country):
+                score -= 60.0
+            elif not offered:
+                score *= 0.6          # an attack needs support to work; the support pass adds it
+        if offered:
+            score += 5.0              # someone promised to support exactly this move
+        if p in self.rel.dmz:
+            score -= 45.0
+        owner = s.sc_owner.get(p)
+        if owner and owner != s.me and self.rel.friendly(owner):
+            score -= 40.0
+        home_of = m.terr[p].home_country
+        if home_of and home_of != s.me and self.rel.friendly(home_of):
+            score -= 15.0
+        # Leaving a centre that someone could walk into
+        if here_is_sc and here_owner == s.me and self.threats(here):
+            score -= 5.0 + 4.0 * s.is_fall
+        if here_is_sc and here_owner != s.me and s.is_fall:
+            score -= 2.5 * self.sc_value(here)
+        return score + (self._jitter() if jitter else 0.0)
+
+    def _hostile_strength(self, p: int, exclude: Unit | None = None) -> float:
+        """A rough guess at the strongest non-friendly force that could contest p next turn: per country, its units
+        that could move in (one counts) plus those that could support (half each). A unit already in p counts
+        as its holder."""
+        s, m = self.s, self.m
+        best = 0.0
+        by_country: dict[int, list[Unit]] = {}
+        for u in s.units:
+            if u.retreating or u.country == s.me or self.rel.friendly(u.country) or u is exclude:
+                continue
+            by_country.setdefault(u.country, []).append(u)
+        for country, us in by_country.items():
+            holder = next((u for u in us if m.parent(u.terr) == p), None)
+            movers = [u for u in us if u is not holder and
+                      any(m.parent(t) == p for t in m.move_targets(u.type, u.terr))]
+            supporters = [u for u in us if u is not holder and p in m.support_reach(u.type, u.terr)]
+            if holder is None and not movers:
+                continue
+            strength = 1.0 + 0.5 * max(0, len(supporters) - (0 if holder else 1))
+            best = max(best, strength)
+        return best
+
+    def _add_supports(self, units, options, assigned, claimed, notes) -> None:
+        s, m = self.s, self.m
+
+        def vacating(u: Unit) -> bool:
+            here = m.parent(u.terr)
+            return any(v is not u and x.type == "Move" and m.parent(x.to) == here for v, x in assigned.items())
+
+        committed: set[Unit] = set()      # movers in a backed attack, and their supporters
+
+        def cost(u: Unit) -> float | None:
+            """What u gives up by supporting instead of doing its current order (None: it can't)."""
+            if u in committed:
+                return None
+            o = assigned[u]
+            if o.type == "Hold":
+                return 0.0             # a supporting unit still holds its ground
+            if o.type != "Move" or vacating(u):
+                return None
+            hold = Order("Hold", terr=u.terr, unit_type=u.type, country=u.country)
+            return max(0.0, self._score(u, o, jitter=False) - self._score(u, hold, jitter=False))
+
+        attacks = []
+        for u, o in assigned.items():
+            if o.type != "Move":
+                continue
+            p = m.parent(o.to)
+            defence = self._hostile_strength(p)
+            if defence <= 0:
+                continue
+            occupant = s.unit_at(p)
+            gain = self._score(u, o, jitter=False) + (3.0 if occupant and occupant.country != s.me else 0.0)
+            attacks.append((gain, defence, u, o))
+        attacks.sort(key=lambda x: -x[0])
+        for gain, defence, mover, mv in attacks:
+            p, frm = m.parent(mv.to), m.parent(mover.terr)
+            strength = 1.0 + sum(1 for _, f, t in self.rel.offered_supports if f == frm and t == p)
+            candidates = []
+            for v in units:
+                if v is mover:
+                    continue
+                c = cost(v)
+                sup = next((x for x in options[v] if x.type == "Support move" and x.to == p and x.frm == frm), None)
+                if c is not None and sup is not None:
+                    candidates.append((c, v, sup))
+            candidates.sort(key=lambda x: x[0])
+            chosen, spent = [], 0.0
+            for c, v, sup in candidates:
+                if strength > defence:
+                    break
+                if spent + c > gain:
+                    break
+                chosen.append((v, sup))
+                spent += c
+                strength += 1
+            if strength <= defence:
+                continue                # not enough to make it work: don't waste the units
+            for v, sup in chosen:
+                if assigned[v].type == "Move":
+                    claimed.discard(m.parent(assigned[v].to))
+                assigned[v] = sup
+                committed.add(v)
+            if chosen:
+                committed.add(mover)
+                notes.append(f"{s.unit_label(mover)} -> {m.name(p)} with {len(chosen)} support(s)")
+
+        # threatened centres we hold: support the holder if someone could take it
+        for u, o in list(assigned.items()):
+            here = m.parent(u.terr)
+            if o.type == "Move" or not (m.terr[here].supply and s.sc_owner.get(here) == s.me):
+                continue
+            threat = self._hostile_strength(here, exclude=None)
+            if threat < 1.0:
+                continue
+            need = int(threat)          # strength 1 + need supports beats a threat of `need`... roughly
+            for c, v, sup in sorted(((cost(v), v, x) for v in units if v is not u for x in options[v]
+                                     if x.type == "Support hold" and x.to == here), key=lambda t: (t[0] is None, t[0] or 0)):
+                if need <= 0:
+                    break
+                if c is None or c > self.sc_value(here) + 6.0:
+                    continue
+                if assigned[v].type not in ("Hold", "Move"):
+                    continue
+                if assigned[v].type == "Move":
+                    claimed.discard(m.parent(assigned[v].to))
+                assigned[v] = sup
+                committed.add(v)
+                need -= 1
+
+    def plan_movement(self) -> Plan:
+        s, m = self.s, self.m
+        units = s.my_units
+        options = {u: unit_options(s, u) for u in units}
+        assigned: dict[Unit, Order] = {}
+        notes: list[str] = []
+
+        # 1. Supports we promised come first
+        for country, frm, to in self.rel.promised_supports:
+            for u in units:
+                if u in assigned:
+                    continue
+                want_type = "Support hold" if to is None else "Support move"
+                match = next((o for o in options[u] if o.type == want_type and
+                              (o.to == frm if to is None else (o.frm == frm and o.to == to))), None)
+                if match:
+                    assigned[u] = match
+                    notes.append(f"keeping promise to {m.country_name(country)}: {match.describe(s)}")
+                    break
+
+        # 2. Greedy holds and moves
+        scored = []
+        for u in units:
+            if u in assigned:
+                continue
+            for o in options[u]:
+                if o.type in ("Hold", "Move"):
+                    scored.append((self._score(u, o), u, o))
+        scored.sort(key=lambda x: -x[0])
+        claimed: set[int] = set()
+        for _, u, o in scored:
+            if u in assigned:
+                continue
+            if o.type == "Move":
+                p = m.parent(o.to)
+                if p in claimed:
+                    continue
+                own = s.unit_at(p)
+                if own and own.country == s.me:
+                    # only into a space our own unit is leaving, and not by swapping places with it (that bounces)
+                    if own not in assigned or assigned[own].type != "Move" or \
+                            m.parent(assigned[own].to) == m.parent(u.terr):
+                        continue
+                claimed.add(p)
+            else:
+                claimed.add(m.parent(u.terr))
+            assigned[u] = o
+        for u in units:
+            assigned.setdefault(u, Order("Hold", terr=u.terr, unit_type=u.type, country=u.country))
+
+        # 3. Supports: back attacks that face resistance, then defend threatened centres
+        self._add_supports(units, options, assigned, claimed, notes)
+
+        # 4. Convoys: a convoyed move needs every fleet on its path ordered to convoy
+        for u, o in list(assigned.items()):
+            if o.type == "Move" and o.via_convoy:
+                fleets = [v for v in units if v.terr in o.convoy_path[1:]]
+                convoy_orders = {}
+                for f in fleets:
+                    c = next((x for x in options[f] if x.type == "Convoy" and x.frm == m.parent(u.terr)
+                              and x.to == o.to and x.convoy_path == o.convoy_path), None)
+                    if c is None:
+                        break
+                    convoy_orders[f] = c
+                if len(convoy_orders) == len(fleets):
+                    assigned.update(convoy_orders)
+                else:
+                    assigned[u] = Order("Hold", terr=u.terr, unit_type=u.type, country=u.country)
+
+        wanted = {m.parent(o.to) for o in assigned.values() if o.type == "Move"}
+        return Plan(orders=[assigned[u] for u in units], notes=notes, wanted=wanted)
+
+    # ------------------------------------------------------------------ retreats
+    def plan_retreats(self) -> Plan:
+        s, m = self.s, self.m
+        orders, taken = [], set()
+        for u in s.my_retreating_units:
+            best, best_score = None, -1e9
+            for o in retreat_options(s, u):
+                if o.type == "Disband":
+                    score = -2.0
+                else:
+                    p = m.parent(o.to)
+                    if p in taken:
+                        continue
+                    score = self.proximity(u.type, o.to) + self.sc_value(p)
+                    if m.terr[p].supply and s.sc_owner.get(p) == s.me:
+                        score += 4.0
+                if score > best_score:
+                    best, best_score = o, score
+            if best.type == "Retreat":
+                taken.add(m.parent(best.to))
+            orders.append(best)
+        return Plan(orders=orders)
+
+    # ------------------------------------------------------------------ builds
+    def plan_builds(self) -> Plan:
+        s, m = self.s, self.m
+        n = build_count(s)
+        if n > 0:
+            sites = build_sites(s)
+            fleets = sum(1 for u in s.my_units if u.type == "Fleet")
+            armies = len(s.my_units) - fleets
+            choices = []
+            for site in sites:
+                best, best_score = None, -1e9
+                for o in build_options(s, site):
+                    score = self.proximity(o.unit_type, o.to)
+                    if o.unit_type == "Fleet":
+                        score += 2.0 if fleets < armies / 2 else 0.0
+                        if m.country_name(s.me) == "England":
+                            score += 4.0
+                    else:
+                        score += 1.0 if armies <= fleets else 0.0
+                    if score > best_score:
+                        best, best_score = o, score
+                if best:
+                    choices.append((best_score + 3.0 * len(self.threats(site)), best))
+            choices.sort(key=lambda x: -x[0])
+            orders = [o for _, o in choices[:n]]
+            if len(orders) < n:
+                orders.append(wait_order())
+            return Plan(orders=orders)
+        if n < 0:
+            opts = destroy_options(s)
+
+            def keep_value(o: Order) -> float:
+                unit = s.unit_at(o.to)
+                v = self.proximity(unit.type, unit.terr) if unit else 0.0
+                if m.terr[o.to].supply and self.threats(o.to):
+                    v += 6.0
+                return v
+            opts.sort(key=keep_value)
+            return Plan(orders=opts[:-n])
+        return Plan(orders=[])
+
+    # ------------------------------------------------------------------ entry point
+    def plan(self) -> Plan:
+        if self.s.phase == "Diplomacy":
+            return self.plan_movement()
+        if self.s.phase == "Retreats":
+            return self.plan_retreats()
+        if self.s.phase == "Builds":
+            return self.plan_builds()
+        return Plan(orders=[])
+
+
+def neutral_centres_nearby(state: GameState, radius: int = 3) -> int:
+    """Unowned supply centres within `radius` moves of any of our units."""
+    m = state.map
+    count = 0
+    for sc in m.supply_centers:
+        if sc in state.sc_owner:
+            continue
+        if any(m.distances(u.type, u.terr).get(sc, 99) <= radius for u in state.my_units):
+            count += 1
+    return count
+
+
+def choose_target(state: GameState, relations: Relations) -> int | None:
+    """The neighbour to press against: enemies first, then the weakest nearby power we have no pact with. Once the
+    neutral centres near us are gone, a power we're only at peace with (not allied to) can become the target too:
+    we won't attack while the pact lasts, but we won't renew it either."""
+    best, best_score = None, -1e9
+    me = state.me
+    allow_peaceful = neutral_centres_nearby(state) == 0
+    for c in state.neighbours_of(me):
+        if c == me or c == 0 or c not in state.members:
+            continue
+        if c not in relations.enemies and (c in relations.allies or (c in relations.peace and not allow_peaceful)):
+            continue
+        their_scs_near = 0
+        for t, owner in state.sc_owner.items():
+            if owner == c and any(state.map.parent(u.terr) in state.map.neighbours(t) | {t}
+                                  for u in state.my_units):
+                their_scs_near += 1
+        score = their_scs_near * 2 - state.sc_count(c) + (10 if c in relations.enemies else 0)
+        if score > best_score:
+            best, best_score = c, score
+    return best
