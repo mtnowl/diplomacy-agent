@@ -1,8 +1,9 @@
 from conftest import COUNTRIES, make_state
+from test_obeying import said
 
 from diplobot.memory import Agreement, GameMemory
 from diplobot.orders import unit_options
-from diplobot.press import Interpretation, Negotiator, Proposal, regex_interpret
+from diplobot.press import Interpretation, Negotiator, Proposal
 from diplobot.strategy import Planner, Relations
 
 
@@ -48,20 +49,6 @@ def test_planner_keeps_promised_support(gmap, game_json):
                for o in plan.orders)
 
 
-def test_regex_understands_explicit_requests(gmap, game_json):
-    s = make_state(gmap, game_json, "France")
-    p = regex_interpret(s, "Could you support my army in Ruhr into Belgium? I won't attack you.")
-    kinds = {x.type for x in p}
-    sup = next(x for x in p if x.type == "support_request")
-    assert gmap.name(sup.frm) == "Ruhr" and gmap.name(sup.to) == "Belgium"
-    assert "peace" in kinds
-    p = regex_interpret(s, "Let's keep Burgundy empty this year, deal?")
-    dmz = next(x for x in p if x.type == "dmz")
-    assert [gmap.name(t) for t in dmz.territories] == ["Burgundy"]
-    p = regex_interpret(s, "I will support Bur - Mun if you like")
-    assert p[0].type == "support_offer"
-
-
 def test_negotiator_decides_supports_by_legality(gmap, game_json):
     s = make_state(gmap, game_json, "France", units=[
         ("France", "Army", "Burgundy"), ("France", "Fleet", "Brest"), ("Germany", "Army", "Ruhr"),
@@ -91,6 +78,7 @@ def test_peace_and_pending_proposals(gmap, game_json):
     # we proposed a DMZ to Germany; "sounds good" settles it
     mem.pending[str(COUNTRIES["Germany"])] = {"turn": 0, "text": "Keep Burgundy empty?", "proposals": [
         {"type": "dmz", "territories": [gmap.find("Burgundy")], "against": None}]}
+    nego.llm = said(answer_to_our_proposal="accept")
     interp = nego.interpret(COUNTRIES["Germany"], "Sounds good to me!")
     assert interp.answer_to_ours == "accept"
     assert nego.settle_pending(COUNTRIES["Germany"], interp)
@@ -117,6 +105,7 @@ def test_partial_acceptance_only_settles_what_was_accepted(gmap, game_json):
     mem.pending[str(russia)] = {"turn": 0, "text": "Peace, and keep Rumania and Galicia empty?", "proposals": [
         {"type": "peace", "territories": [], "against": None},
         {"type": "dmz", "territories": [gmap.find("Rumania"), gmap.find("Galicia")], "against": None}]}
+    nego.llm = said(answer_to_our_proposal="partial", accepted_kinds=["peace"])
     interp = nego.interpret(russia, "Yes to peace, but I won't keep Rumania empty.")
     assert interp.answer_to_ours == "partial"
     made = nego.settle_pending(russia, interp)
@@ -156,14 +145,24 @@ def test_abbreviations_are_spelled_out_for_the_model(gmap):
     assert gmap.country_id("tur") == COUNTRIES["Turkey"]
 
 
-def test_regex_understands_abbreviations(gmap, game_json):
-    s = make_state(gmap, game_json, "Turkey")
-    dmz = next(x for x in regex_interpret(s, "stay out of arm and sev please") if x.type == "dmz")
-    assert sorted(gmap.name(t) for t in dmz.territories) == ["Armenia", "Sevastopol"]
-    sup = next(x for x in regex_interpret(s, "support A Bud - Rum?") if x.type == "support_request")
-    assert (gmap.name(sup.frm), gmap.name(sup.to)) == ("Budapest", "Rumania")
-    ally = next(x for x in regex_interpret(s, "ally with me against aus") if x.type == "alliance")
-    assert ally.against == COUNTRIES["Austria"]
+def test_order_notation_is_spelled_out_for_the_model(gmap):
+    x = gmap.expand_abbreviations
+    # supports, convoys and holds
+    assert x("mar s par-bur") == "mar (Marseilles) s (supports) par (Paris)-bur (Burgundy)"
+    assert x("A Par S A Mar") == "A Par (Paris) S (supports) A Mar (Marseilles)"
+    assert x("F ENG C A PIC - BEL") == "F ENG (English Channel) C (convoys) A PIC (Picardy) - BEL (Belgium)"
+    assert x("bre h, par h and mar h") == "bre (Brest) h (holds), par (Paris) h (holds) and mar (Marseilles) h (holds)"
+    # coasts, including Bulgaria's east coast, which webDiplomacy calls its North Coast
+    assert x("F StP(sc) - Bot") == "F StP(sc) (St. Petersburg (South Coast)) - Bot (Gulf of Bothnia)"
+    assert x("F Spa/nc - Mao") == "F Spa/nc (Spain (North Coast)) - Mao (Mid-Atlantic Ocean)"
+    assert x("Bul EC - Con") == "Bul EC (Bulgaria (North Coast)) - Con (Constantinople)"
+    # "eng" is the English Channel where a unit goes, and ambiguous otherwise
+    assert x("don't go to eng") == "don't go to eng (English Channel)"
+    assert x("war with eng") == "war with eng (England or English Channel)"
+    assert x("stay out of the channel") == "stay out of the channel (English Channel)"
+    # letters that aren't order notation stay as they are
+    for text in ("I'll support you", "its a deal", "s'il vous plait", "c'mon, hold on"):
+        assert x(text) == text
 
 
 def test_model_sees_spelled_out_abbreviations(gmap, game_json):
@@ -185,3 +184,29 @@ def test_model_sees_spelled_out_abbreviations(gmap, game_json):
     interp = nego.interpret(COUNTRIES["Russia"], "ally with me, give me rum")
     nego.compose_reply(COUNTRIES["Russia"], "ally with me, give me rum", nego.decide(COUNTRIES["Russia"], interp, None))
     assert all("give me rum (Rumania)" in p for p in llm.prompts) and len(llm.prompts) == 2
+
+
+def test_we_write_territories_as_abbreviations(gmap):
+    a = gmap.abbreviate
+    assert a("Orders: F St. Petersburg (South Coast) moves out; A Paris -> Picardy; F Black Sea supports "
+             "Bulgaria -> Rumania.") == "Orders: F StP/sc moves out; A Par -> Pic; F BLA supports Bul -> Rum."
+    assert a("Agreed: F Spain (North Coast) -> Mid-Atlantic Ocean; F Bulgaria (North Coast) holds") == \
+        "Agreed: F Spa/nc -> MAO; F Bul/ec holds"
+    # seas in capitals, so the Channel isn't mistaken for England; "the" goes, as players write it
+    assert a("I'll stay out of the English Channel, England, and the channel too.") == \
+        "I'll stay out of ENG, England, and ENG too."
+    assert a("My fleet in the North Sea will support you into Belgium.") == "My fleet in NTH will support you into Bel."
+    # what is already short, and countries, stay as written
+    assert a("bur and par stay; peace with Turkey") == "bur and par stay; peace with Turkey"
+
+
+def test_messages_go_out_abbreviated(gmap, game_json):
+    from test_personas import _bot
+    s = make_state(gmap, game_json, "France")
+    sent = []
+    bot = _bot()
+    bot.client.send_message = lambda game_id, frm, to, text: sent.append(text)
+    mem = GameMemory(game_id=1, country=s.me)
+    bot._send_raw(s, mem, COUNTRIES["England"], "Agreed: A Paris -> Burgundy.", "")
+    assert sent == ["Agreed: A Par -> Bur."]
+    assert mem.conversation(COUNTRIES["England"])[-1]["text"] == "Agreed: A Par -> Bur."    # remembered as sent

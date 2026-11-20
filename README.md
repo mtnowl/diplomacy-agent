@@ -25,7 +25,8 @@ keeps agreements, and remembers who betrayed it.
                  ▼
  press.py: LLM turns incoming messages into structured proposals ──► engine decides (legal? sensible?
            trustworthy?) ──► LLM writes an in-character reply. Also opens conversations and calls out
-           betrayals. Falls back to keyword parsing and template messages if no model is reachable.
+           betrayals. The model reads every message (a message it can't read waits for the next poll);
+           replies fall back to templates if it can't write. Bots write territories as abbreviations.
                  │
                  ▼
  bot.py: game/sendmessage, game/orders (saved straight away, marked ready after the negotiation window)
@@ -187,7 +188,11 @@ The main knobs:
 - `max_replies_per_phase` / `max_openers_per_phase`: message limits, so bots don't flood you. Bots also never repeat
   an offer: each proposes peace to you once (again only after an agreed peace lapses), and after the first spring a
   bot only starts a conversation to offer peace or an alliance, never just to suggest a demilitarised zone.
-- `[llm]`: model server and model. `enabled = false` or `--no-llm` plays with template messages.
+- `[llm]`: model server and model. The model reads every message: a message it can't read is left unanswered and
+  read again next poll, with no orders submitted for that game meanwhile. The model's orders for units a message never
+  mentions are ignored. `enabled = false` or `--no-llm` is only for no-press games: without a model, bots can't read
+  messages. `tools/eval_reading.py` measures how well the configured model reads terse messages (run it in the
+  bots container: `docker compose exec -T bots python tools/eval_reading.py`).
 - `planner`: how bots choose orders, `"policy"` (the default: the policy network) or `"heuristic"`; a `[[bots]]`
   entry can set its own, e.g. to compare the two. `DIPLOBOT_PLANNER` overrides the default. `run` refuses to start
   if a policy bot has no service to talk to.
