@@ -46,14 +46,28 @@ keeps agreements, and remembers who betrayed it.
 - **Strategy.** The policy network (`policy/`, Meta's [Diplodocus](https://arxiv.org/abs/2210.05492) policy from
   [diplomacy_cicero](https://github.com/facebookresearch/diplomacy_cicero), 8M parameters, about 15 ms per decision
   on a CPU) chooses orders for every phase. For each unit the bot sends the orders it may be given: its legal
-  options from `orders.py`, minus what its agreements rule out (DMZs, friends' units and centres), or just the
-  order it promised. The service deletes every other candidate before the network decodes, so a promise is always
-  kept, and the network, which picks one unit at a time, plays the others around it. There is no fallback: if the
+  options from `orders.py`, minus what its agreements and goals rule out (DMZs; the units and centres of powers
+  it's sparing; moving off a place it was told to defend), or just the order it promised ("move out" allows only
+  moves out, avoiding what was named). The service deletes every other candidate before the network decodes, so a
+  promise is always kept, and the network, which picks one unit at a time, plays the others around it. Attack and
+  take goals choose among the network's samples (drawn more widely while a goal is active): "attack Italy only"
+  sends Austria's opening fleet to Venice instead of Albania. The network samples with the bot's per-phase seed,
+  so the plan a reply previews is the plan that's ordered. There is no fallback: if the
   service is down, the map isn't Classic or an answer can't be played, the bot logs an error and submits nothing
   for that game until its next poll. The model files are licensed CC-BY-NC 4.0 (non-commercial).
   `planner = "heuristic"` uses `strategy.py`'s own planner instead (it knows the rules and plays sensibly, but
   isn't strong: in six no-press test games of one network-driven country against six heuristic ones, the network
   won five outright and was tied for the most centres when the sixth stalled).
+- **Orders from players.** Orders written out in a message (*"rum-bud, tri s rum-bud"*, *"move Paris to Picardy"*,
+  *"hold bla"*, *"move out of Denmark"*, *"get out of the Balkans"*, *"nth convoys lon-bel"*) are read exactly,
+  without the model; the model, which sees the board and the recent conversation, reads the rest (*"all of them"*,
+  *"I said move out, not hold"*). An agreed order is given exactly as promised: nothing later in planning may change
+  it, the reply ends with the orders as they will be entered, and a broken promise is logged as a warning.
+- **Goals from players.** Vaguer instructions (*"attack Italy only"*, *"go after Turkey"*, *"leave Austria alone"*,
+  *"take Belgium"*, *"defend Munich"*, *"never mind Italy"*) become standing goals that weigh the planner's choices
+  until called off (a "take" lapses once the place is ours, or after two years). "Only" spares every other power
+  without trusting it. Explicit orders still come first. The reply ends with the orders the goal leads to this turn,
+  so the player can correct them. Giving a bot goals doesn't stop it attacking that player; only being told to does.
 - **Memory.** Each bot keeps a small JSON file per game (`data_dir/<bot>/game-<id>.json`) with agreements, trust,
   conversations and bookkeeping, so it can be stopped and restarted at any time.
 
@@ -170,7 +184,7 @@ See `config.example.toml`. The main knobs:
 
   | Preset | Behaviour |
   | --- | --- |
-  | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, moving or holding its own units, draws. Forgives betrayals when asked for peace again. Refuses only what the rules make impossible, and says why. |
+  | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, orders for its own units (move, hold, move out, support, convoy), goals (attack, leave alone, take, defend), draws. Refuses only what the rules make impossible, and says why. Never proposes anything itself (no openers, nothing new suggested in replies) and ignores betrayals: no accusations, no lost trust, no grudges. |
 
 Bots only negotiate with human players: they never message other bots and ignore messages from them, so in an
 all-bot game there is no press at all.

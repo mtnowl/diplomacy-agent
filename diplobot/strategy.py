@@ -16,6 +16,59 @@ from .orders import (Order, build_count, build_options, build_sites, destroy_opt
 from .state import GameState, Unit
 
 
+ORDER_ACTIONS = ("move", "hold", "leave", "support", "convoy")
+
+
+@dataclass(frozen=True)
+class PromisedOrder:
+    """An order for one of our units that someone asked for and we agreed to."""
+    country: int                 # who asked
+    unit: int                    # parent id of our unit
+    action: str                  # one of ORDER_ACTIONS; 'leave' is any move out of where the unit is
+    to: int | None = None        # move: destination; support/convoy: the target of the helped move (None: hold)
+    helped: int | None = None    # support/convoy: parent id of the unit supported or convoyed
+    avoid: tuple[int, ...] = ()  # leave: parent ids it mustn't move into ("out of the Balkans")
+    source: str = ""             # the message they asked in, word for word
+
+
+def order_for(state: GameState, options: list[Order], action: str, to: int | None = None,
+              helped: int | None = None, prefer_convoy: bool = False) -> Order | None:
+    """The legal order among a unit's options that does what was asked, or None. 'leave' isn't resolved here: any
+    move out will do, so the planner picks one."""
+    m = state.map
+    if action == "hold":
+        return next((o for o in options if o.type == "Hold"), None)
+    if action == "move":
+        moves = [o for o in options if o.type == "Move" and to is not None and m.parent(o.to) == to]
+        return min(moves, key=lambda o: o.via_convoy != prefer_convoy, default=None)
+    if action == "support":
+        if to is None:
+            return next((o for o in options if o.type == "Support hold" and o.to == helped), None)
+        return next((o for o in options if o.type == "Support move" and o.frm == helped and o.to == to), None)
+    if action == "convoy":
+        return next((o for o in options if o.type == "Convoy" and o.frm == helped and to is not None
+                     and m.parent(o.to) == to), None)
+    return None
+
+
+def keeps(state: GameState, order: Order, promise: PromisedOrder) -> bool:
+    """Whether an order does what we promised."""
+    m = state.map
+    if promise.action == "leave":
+        return order.type == "Move" and m.parent(order.to) not in promise.avoid
+    if promise.action == "move":
+        return order.type == "Move" and m.parent(order.to) == promise.to
+    if promise.action == "hold":
+        return order.type == "Hold"
+    if promise.action == "support":
+        if promise.to is None:
+            return order.type == "Support hold" and order.to == promise.helped
+        return order.type == "Support move" and order.frm == promise.helped and order.to == promise.to
+    if promise.action == "convoy":
+        return order.type == "Convoy" and order.frm == promise.helped and m.parent(order.to) == promise.to
+    return False
+
+
 @dataclass
 class Relations:
     """What diplomacy has established, from our side, for the phase being planned."""
@@ -27,12 +80,25 @@ class Relations:
     # (country we promised, from parent id, to parent id or None for a support hold)
     offered_supports: list[tuple[int, int, int]] = field(default_factory=list)
     # (country that offered, from parent id of our unit, to parent id): they said they'd support this move of ours
-    promised_orders: list[tuple[int, int, int | None]] = field(default_factory=list)
-    # (country we promised, parent id of our unit, parent id to move to or None to hold): orders they asked for
+    promised_orders: list["PromisedOrder"] = field(default_factory=list)   # orders for our units they asked for
     target: int | None = None                             # the power we're currently pressing against
+    # goals a player set us ("directives"): powers to attack, powers to leave alone, places to take or defend
+    attack: set[int] = field(default_factory=set)
+    spared: set[int] = field(default_factory=set)
+    exclusive: bool = False                               # attack only the powers in `attack`, nobody else
+    take: set[int] = field(default_factory=set)
+    defend: set[int] = field(default_factory=set)
 
     def friendly(self, country: int) -> bool:
+        """Partners: we neither attack them nor fear them."""
         return country in self.peace or country in self.allies
+
+    def spare(self, country: int) -> bool:
+        """Powers we won't attack. Sparing someone ("attack only Italy") isn't trusting them: their units still
+        count as threats."""
+        if country in self.attack:
+            return False
+        return self.friendly(country) or country in self.spared or self.exclusive
 
 
 @dataclass
@@ -40,6 +106,7 @@ class Plan:
     orders: list[Order]
     notes: list[str] = field(default_factory=list)       # human-readable reasons, for logs and the LLM
     wanted: set[int] = field(default_factory=set)        # parent ids we're moving into or would like to
+    broken: list[str] = field(default_factory=list)      # promised orders the plan doesn't keep (should be none)
 
 
 class Planner:
@@ -60,11 +127,13 @@ class Planner:
             return 0.0
         if owner is None:
             return 10.0
-        if self.rel.friendly(owner):
+        if self.rel.spare(owner):
             return 0.5
         v = 7.0
         if owner in self.rel.enemies or owner == self.rel.target:
             v += 3.0
+        if owner in self.rel.attack:
+            v += 4.0
         return v
 
     def proximity(self, unit_type: str, terr: int) -> float:
@@ -73,10 +142,17 @@ class Planner:
         for p, d in self.m.distances(unit_type, terr).items():
             if d > 4:
                 continue
-            v = self.sc_value(p)
+            v = self.sc_value(p) + (8.0 if p in self.rel.take and not self._ours_already(p) else 0.0)
             if v and p not in self.rel.dmz:
                 total += v * (0.45 ** d)
         return total
+
+    def _ours_already(self, p: int) -> bool:
+        """A place we were asked to take that we hold: a centre we own, or anywhere else our unit stands."""
+        if self.m.terr[p].supply:
+            return self.s.sc_owner.get(p) == self.s.me
+        u = self.s.unit_at(p)
+        return bool(u and u.country == self.s.me)
 
     def threats(self, p: int) -> list[Unit]:
         """Foreign, non-friendly units that could move into p next turn."""
@@ -106,6 +182,10 @@ class Planner:
                 score += 2.5 * self.sc_value(here) + 4.0   # sit on it so it becomes ours
             if here in self.rel.dmz:
                 score -= 30.0         # we agreed to keep this space empty: move out
+            if here in self.rel.defend:
+                score += 10.0         # asked to hold on to it
+            if here in self.rel.take and not self._ours_already(here):
+                score += 6.0          # we got in; sit on it until it's ours
             return score + (self._jitter() if jitter else 0.0)
 
         if order.type != "Move":
@@ -119,19 +199,27 @@ class Planner:
         occupant = s.unit_at(p)
         offered = any(frm == here and to == p for _, frm, to in self.rel.offered_supports)
         if occupant and occupant.country != s.me:
-            if self.rel.friendly(occupant.country):
+            if self.rel.spare(occupant.country):
                 score -= 60.0
-            elif not offered:
+            elif not offered and occupant.country not in self.rel.attack:
                 score *= 0.6          # an attack needs support to work; the support pass adds it
         if offered:
             score += 5.0              # someone promised to support exactly this move
+        if occupant and occupant.country in self.rel.attack:
+            score += 3.0              # asked to attack them
+        if p in self.rel.take and not self._ours_already(p):
+            score += 12.0
+        if p in self.rel.defend and occupant is None:
+            score += 6.0
+        if here in self.rel.defend:
+            score -= 10.0
         if p in self.rel.dmz:
             score -= 45.0
         owner = s.sc_owner.get(p)
-        if owner and owner != s.me and self.rel.friendly(owner):
+        if owner and owner != s.me and self.rel.spare(owner):
             score -= 40.0
         home_of = m.terr[p].home_country
-        if home_of and home_of != s.me and self.rel.friendly(home_of):
+        if home_of and home_of != s.me and self.rel.spare(home_of):
             score -= 15.0
         # Leaving a centre that someone could walk into
         if here_is_sc and here_owner == s.me and self.threats(here):
@@ -193,6 +281,8 @@ class Planner:
                 continue
             occupant = s.unit_at(p)
             gain = self._score(u, o, jitter=False) + (3.0 if occupant and occupant.country != s.me else 0.0)
+            if (occupant and occupant.country in self.rel.attack) or p in self.rel.take:
+                gain += 4.0             # what we were asked to do: worth more supports
             attacks.append((gain, defence, u, o))
         attacks.sort(key=lambda x: -x[0])
         for gain, defence, mover, mv in attacks:
@@ -230,7 +320,8 @@ class Planner:
         # threatened centres we hold: support the holder if someone could take it
         for u, o in list(assigned.items()):
             here = m.parent(u.terr)
-            if o.type == "Move" or not (m.terr[here].supply and s.sc_owner.get(here) == s.me):
+            if o.type == "Move" or not ((m.terr[here].supply and s.sc_owner.get(here) == s.me)
+                                        or here in self.rel.defend):
                 continue
             threat = self._hostile_strength(here, exclude=None)
             if threat < 1.0:
@@ -250,31 +341,49 @@ class Planner:
                 committed.add(v)
                 need -= 1
 
-    def promises(self, units: list[Unit], options: dict[Unit, list[Order]]
-                 ) -> tuple[dict[Unit, Order], set[int], list[str], set[Unit]]:
-        """The orders we promised: moves and holds first, then supports. Returns (orders by unit, parent ids those
-        orders claim, notes, the units given promised moves or holds)."""
+    def promises(self, units: list[Unit], options: dict[Unit, list[Order]], resolve_leave: bool = True
+                 ) -> tuple[dict[Unit, Order], set[int], list[str], set[Unit], list[tuple["PromisedOrder", Unit]]]:
+        """The orders we promised, then the supports we promised. Returns (orders by unit, parent ids those orders
+        claim, notes, the units they fix, and the 'leave' promises left for the caller to resolve). With
+        resolve_leave, this picks each leaving unit's move itself (the heuristic way) and the last list is empty;
+        without, those units are kept out of the promised supports and left to the caller."""
         s, m = self.s, self.m
         assigned: dict[Unit, Order] = {}
         notes: list[str] = []
         claimed: set[int] = set()
-        for country, frm, to in self.rel.promised_orders:
-            u = next((u for u in units if m.parent(u.terr) == frm and u not in assigned), None)
+        convoyed = {(p.helped, p.to) for p in self.rel.promised_orders if p.action == "convoy"}
+        leaving = []
+        for po in self.rel.promised_orders:
+            u = next((u for u in units if m.parent(u.terr) == po.unit and u not in assigned
+                      and all(u is not lu for _, lu in leaving)), None)
             if u is None:
                 continue
-            if to is None:
-                match = Order("Hold", terr=u.terr, unit_type=u.type, country=u.country)
-            else:
-                match = min((o for o in options[u] if o.type == "Move" and m.parent(o.to) == to),
-                            key=lambda o: o.via_convoy, default=None)
+            if po.action == "leave":
+                leaving.append((po, u))     # after the others, so it can keep out of the spaces they take
+                continue
+            match = order_for(s, options[u], po.action, po.to, po.helped,
+                              prefer_convoy=(po.unit, po.to) in convoyed)
             if match:
                 assigned[u] = match
-                claimed.add(frm if to is None else to)
-                notes.append(f"doing as {m.country_name(country)} asked: {match.describe(s)}")
-        fixed = set(assigned)
+                claimed.add(m.parent(match.to) if match.type == "Move" else po.unit)
+                notes.append(f"doing as {m.country_name(po.country)} asked: {match.describe(s)}")
+        for po, u in (leaving if resolve_leave else []):
+            moves = [o for o in options[u] if o.type == "Move" and m.parent(o.to) not in claimed
+                     and m.parent(o.to) not in po.avoid]
+            # not into a space one of our own units stays in, and by land or sea before by convoy
+            free = [o for o in moves if not (s.unit_at(o.to) and s.unit_at(o.to).country == s.me
+                                             and (s.unit_at(o.to) not in assigned
+                                                  or assigned[s.unit_at(o.to)].type != "Move"))]
+            pool = [o for o in (free or moves) if not o.via_convoy] or free or moves
+            if pool:
+                best = max(pool, key=lambda o: self._score(u, o))
+                assigned[u] = best
+                claimed.add(m.parent(best.to))
+                notes.append(f"doing as {m.country_name(po.country)} asked: {best.describe(s)}")
+        unresolved = [] if resolve_leave else leaving
         for country, frm, to in self.rel.promised_supports:
             for u in units:
-                if u in assigned:
+                if u in assigned or any(u is lu for _, lu in unresolved):
                     continue
                 want_type = "Support hold" if to is None else "Support move"
                 match = next((o for o in options[u] if o.type == want_type and
@@ -283,15 +392,15 @@ class Planner:
                     assigned[u] = match
                     notes.append(f"keeping promise to {m.country_name(country)}: {match.describe(s)}")
                     break
-        return assigned, claimed, notes, fixed
+        return assigned, claimed, notes, set(assigned), unresolved
 
     def plan_movement(self) -> Plan:
         s, m = self.s, self.m
         units = s.my_units
         options = {u: unit_options(s, u) for u in units}
 
-        # 1. Moves, holds and supports we promised come first
-        assigned, claimed, notes, fixed = self.promises(units, options)
+        # 1. Orders and supports we promised come first. A promised order is never changed by a later step.
+        assigned, claimed, notes, fixed, _ = self.promises(units, options)
 
         # 2. Greedy holds and moves
         scored = []
@@ -333,16 +442,23 @@ class Planner:
                 for f in fleets:
                     c = next((x for x in options[f] if x.type == "Convoy" and x.frm == m.parent(u.terr)
                               and x.to == o.to and x.convoy_path == o.convoy_path), None)
-                    if c is None:
-                        break
+                    if c is None or (f in fixed and assigned[f] != c):
+                        break           # a fleet we promised something else to is not free to convoy
                     convoy_orders[f] = c
                 if len(convoy_orders) == len(fleets):
                     assigned.update(convoy_orders)
-                else:
+                elif u not in fixed:
                     assigned[u] = Order("Hold", terr=u.terr, unit_type=u.type, country=u.country)
 
+        broken = []
+        for po in self.rel.promised_orders:
+            u = next((u for u in units if m.parent(u.terr) == po.unit), None)
+            if u is None or not keeps(s, assigned[u], po):
+                broken.append(f"{m.country_name(po.country)} asked for {po.action} by our unit in {m.name(po.unit)}"
+                              + (f" (\"{po.source}\")" if po.source else "")
+                              + (f": we order {assigned[u].describe(s)}" if u else ": we have no unit there"))
         wanted = {m.parent(o.to) for o in assigned.values() if o.type == "Move"}
-        return Plan(orders=[assigned[u] for u in units], notes=notes, wanted=wanted)
+        return Plan(orders=[assigned[u] for u in units], notes=notes, wanted=wanted, broken=broken)
 
     # ------------------------------------------------------------------ retreats
     def plan_retreats(self) -> Plan:

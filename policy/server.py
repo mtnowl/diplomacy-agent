@@ -6,7 +6,8 @@ facebookresearch/diplomacy_cicero), because that code doesn't run on the Python 
     GET  /health   -> {"ok": true, "model": "..."}
     POST /plan     {"game": <dipcc game JSON>, "power": "FRANCE",
                     "allowed": ["A PAR - BUR", "A PAR H", ...],   every order our units may be given
-                    "samples": 8, "temperature": 0.5}
+                    "samples": 8, "temperature": 0.5, "top_p": 0.95,
+                    "seed": 123}                        optional: makes the sampling repeatable
                 -> {"samples": [{"orders": [...], "logprob": -1.2}, ...],   distinct, most likely first
                     "others": {"GERMANY": [...], ...},  what the network expects everyone else to play
                     "ms": 14}
@@ -103,14 +104,17 @@ class Policy:
         power = req["power"]
         n = max(1, min(int(req.get("samples", 8)), 64))
         temperature = float(req.get("temperature", 0.5))
+        top_p = float(req.get("top_p", 0.95))
         ban = disallowed_orders(game, power, req.get("allowed") or [])
         w = self.wrapper
         with self.lock, torch.no_grad():
+            if req.get("seed") is not None:
+                torch.manual_seed(int(req["seed"]))     # same request, same seed: same answer
             batch = w.feature_encoder.encode_inputs([game], w.get_policy_input_version())
             restrict(batch, {ORDER_ID[o] for o in ban})
             batch = w.add_stuff_to_datafields(batch, has_press=False, agent_power=None)
             actions, logprobs = w.forward_policy_from_datafields(
-                batch, temperature=temperature, top_p=0.95, batch_repeat_interleave=n)
+                batch, temperature=temperature, top_p=top_p, batch_repeat_interleave=n)
         me = POWERS.index(power)
         seen, samples = set(), []
         for i, action in enumerate(actions):

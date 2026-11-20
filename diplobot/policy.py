@@ -4,12 +4,19 @@ The network chooses orders the way strong human players would in a game without 
 network can't know about, and that goes in as hard constraints: for each of our units the bot sends the exact list
 of orders it may be given, and the service deletes every other candidate before the network decodes.
 
-* A unit we promised an order to (a support, or a move or hold a player asked for, which is all the obedient
-  persona needs) may only be given that order; the network plays the rest of our units around it.
+* A unit we promised an order to (a move, hold, support or convoy a player asked for, which is how the obedient
+  persona obeys) may only be given that order; one we promised would leave may only move out, and not into the
+  places it was told to avoid. The network plays the rest of our units around them.
 * No unit enters territory we agreed to keep empty, and one standing in it must move out (or hold, if it can't).
-* No unit moves, or supports a move, into the units or supply centres of anyone we're at peace or allied with.
+* No unit moves, or supports a move, into the units or supply centres of a power we're sparing: anyone we're at
+  peace or allied with, told to leave alone, or not named in an "attack only ..." goal.
+* A unit standing on a place we were told to defend stays there (holding or supporting).
 * Every allowed order comes from orders.py's generators, so the network can only choose orders the server accepts.
-* Among the network's samples, one making a move someone promised to support counts for a little more.
+
+Softer goals choose among the network's samples, as a bonus on each sample's log-probability: a move someone
+promised to support, attacks on a power we were told to attack, moving into (or sitting on) a place we were told to
+take, and moving into an empty place we were told to defend. With any of those in play the network draws more
+samples, more widely, so there is something to choose from.
 
 There is no fallback: if the service is down, the map isn't Classic, or the network's answer can't be played, this
 raises PolicyError, the bot logs it and submits nothing for that game until the next poll tries again. Which
@@ -23,11 +30,11 @@ from dataclasses import dataclass
 import requests
 
 from .config import PLANNERS
-from .dipnet import DipNetMap, game_json, match, parse, to_dipnet, unit_of
+from .dipnet import DipNetMap, game_json, match, to_dipnet, unit_of
 from .orders import (Order, build_count, build_options, build_sites, destroy_options, retreat_options,
                      unit_options, wait_order)
 from .state import GameState, Unit
-from .strategy import Plan, Planner, Relations
+from .strategy import Plan, Planner, Relations, keeps
 
 log = logging.getLogger("diplobot.policy")
 
@@ -40,7 +47,14 @@ class PolicyError(Exception):
 class PolicySettings:
     samples: int = 8              # order sets drawn per decision; the most likely (after bonuses) is played
     temperature: float = 0.5
+    # When goals or offered supports give bonuses to choose by, draw more and wider (the network is very sure of
+    # itself: at the usual settings an attack it wasn't going to make never comes up). Log-probabilities don't
+    # depend on the sampling temperature, so samples stay comparable.
+    goal_samples: int = 64
+    goal_temperature: float = 1.0
+    goal_top_p: float = 1.0
     offered_support_bonus: float = 1.0   # log-probability credit per move someone promised to support
+    goal_bonus: float = 3.0              # per order that works towards an attack, take or defend goal
 
 
 class PolicyClient:
@@ -78,11 +92,12 @@ class PolicyPlanner:
     """Same interface as strategy.Planner: plan() -> Plan."""
 
     def __init__(self, state: GameState, relations: Relations | None, client: PolicyClient,
-                 settings: PolicySettings | None = None):
+                 settings: PolicySettings | None = None, seed: int | None = None):
         self.s = state
         self.rel = relations or Relations()
         self.client = client
         self.settings = settings or PolicySettings()
+        self.seed = seed        # the network samples; the same seed gives the same plan (e.g. a preview, then orders)
 
     def plan(self) -> Plan:
         s = self.s
@@ -98,7 +113,7 @@ class PolicyPlanner:
         return Plan(orders=[])
 
     # ------------------------------------------------------------------ helpers
-    def _ask(self, dm: DipNetMap, allowed: list[Order]) -> dict:
+    def _ask(self, dm: DipNetMap, allowed: list[Order], wide: bool = False) -> dict:
         s = self.s
         texts = []
         for o in allowed:
@@ -106,17 +121,30 @@ class PolicyPlanner:
             if t is None:
                 raise PolicyError(f"can't express {o.describe(s)} for the policy network")
             texts.append(t)
+        st = self.settings
         payload = {"game": game_json(dm, s), "power": dm.power_of[s.me], "allowed": sorted(set(texts)),
-                   "samples": self.settings.samples, "temperature": self.settings.temperature}
+                   "samples": st.goal_samples if wide else st.samples,
+                   "temperature": st.goal_temperature if wide else st.temperature,
+                   "top_p": st.goal_top_p if wide else 0.95}
+        if self.seed is not None:
+            payload["seed"] = self.seed % (2 ** 62)
         return self.client.plan(payload)
 
-    def _friendly_ground(self) -> set[int]:
-        """Parent ids of friendly units and friendly supply centres: not to be attacked."""
+    def _spared_ground(self) -> set[int]:
+        """Parent ids of the units and supply centres of powers we won't attack (Relations.spare)."""
         s, m = self.s, self.s.map
         out = {m.parent(u.terr) for u in s.units if not u.retreating and u.country != s.me
-               and self.rel.friendly(u.country)}
-        out |= {t for t, c in s.sc_owner.items() if c != s.me and self.rel.friendly(c)}
+               and self.rel.spare(u.country)}
+        out |= {t for t, c in s.sc_owner.items() if c != s.me and self.rel.spare(c)}
         return out
+
+    def _ours_already(self, p: int) -> bool:
+        """A place we were asked to take that we hold: a centre we own, or anywhere else our unit stands."""
+        s = self.s
+        if s.map.terr[p].supply:
+            return s.sc_owner.get(p) == s.me
+        u = s.unit_at(p)
+        return bool(u and u.country == s.me)
 
     def _match(self, dm: DipNetMap, text: str, options: list[Order]) -> Order:
         o = match(dm, text, options)
@@ -126,56 +154,87 @@ class PolicyPlanner:
 
     # ------------------------------------------------------------------ movement
     def _movement(self, dm: DipNetMap) -> Plan:
-        s, m = self.s, self.s.map
+        s, m, rel = self.s, self.s.map, self.rel
         units = s.my_units
         options = {u: unit_options(s, u) for u in units}
-        promised, _, notes, _ = Planner(s, self.rel).promises(units, options)
-        dmz = set(self.rel.dmz)
-        friendly = self._friendly_ground()
+        promised, claimed, notes, _, leaving = Planner(s, rel).promises(units, options, resolve_leave=False)
+        dmz, defend = set(rel.dmz), set(rel.defend)
+        spared = self._spared_ground()
 
         def permitted(u: Unit, o: Order) -> bool:
-            if o.type == "Move" and m.parent(o.to) in dmz | friendly:
+            here = m.parent(u.terr)
+            if o.type == "Move" and m.parent(o.to) in dmz | spared:
                 return False
-            if o.type == "Support move" and m.parent(o.to) in friendly:
+            if o.type == "Support move" and m.parent(o.to) in spared:
                 return False
-            if m.parent(u.terr) in dmz and o.type != "Move":
+            if here in dmz and o.type != "Move":
+                return False
+            if here in defend and here not in dmz and o.type == "Move":
                 return False
             return True
 
         allowed: dict[Unit, list[Order]] = {}
         for u in units:
+            hold = [Order("Hold", terr=u.terr, unit_type=u.type, country=u.country)]
+            leave = next((po for po, lu in leaving if lu is u), None)
             if u in promised:
-                allowed[u] = [promised[u]]      # a promise beats a pact
+                allowed[u] = [promised[u]]          # a promise beats a pact
+            elif leave is not None:
+                outs = [o for o in options[u] if keeps(s, o, leave)]
+                # keep out of the spaces our other promised orders take, and of pacts, where that leaves a way out
+                allowed[u] = [o for o in outs if m.parent(o.to) not in claimed and permitted(u, o)] \
+                    or [o for o in outs if m.parent(o.to) not in claimed] or outs or hold
             else:
-                allowed[u] = [o for o in options[u] if permitted(u, o)] or \
-                    [Order("Hold", terr=u.terr, unit_type=u.type, country=u.country)]
-        resp = self._ask(dm, [o for opts in allowed.values() for o in opts])
+                allowed[u] = [o for o in options[u] if permitted(u, o)] or hold
 
-        offered = {(frm, to) for _, frm, to in self.rel.offered_supports}
+        offered = {(frm, to) for _, frm, to in rel.offered_supports}
+        attacked = {m.parent(x.terr) for x in s.units if not x.retreating and x.country in rel.attack}
+        attacked |= {t for t, c in s.sc_owner.items() if c in rel.attack}
+        take = {p for p in rel.take if not self._ours_already(p)}
+        soft = bool(offered or attacked or take or defend)
 
-        def value(sample: dict) -> float:
-            bonus = 0.0
+        def bonus(orders: dict[Unit, Order]) -> float:
+            b = 0.0
+            for u, o in orders.items():
+                here = m.parent(u.terr)
+                to = m.parent(o.to) if o.to is not None else None
+                if o.type == "Move" and (here, to) in offered:
+                    b += self.settings.offered_support_bonus
+                if o.type in ("Move", "Support move") and to in attacked:
+                    b += self.settings.goal_bonus
+                if (o.type in ("Move", "Support move") and to in take) or (o.type != "Move" and here in take):
+                    b += self.settings.goal_bonus
+                if (o.type == "Move" and to in defend and s.unit_at(to) is None) or \
+                        (o.type == "Support hold" and to in defend):
+                    b += self.settings.goal_bonus
+            return b
+
+        resp = self._ask(dm, [o for opts in allowed.values() for o in opts], wide=soft)
+        best, best_value, best_texts = None, None, None
+        for sample in resp["samples"]:
+            orders: dict[Unit, Order] = {}
             for text in sample["orders"]:
-                p = parse(text)
-                if p and p.kind == "-" and p.loc in dm.tid_of and p.to in dm.tid_of and \
-                        (m.parent(dm.tid_of[p.loc]), m.parent(dm.tid_of[p.to])) in offered:
-                    bonus += self.settings.offered_support_bonus
-            return sample["logprob"] + bonus
-
-        best = max(resp["samples"], key=value)
-        assigned: dict[Unit, Order] = {}
-        for text in best["orders"]:
-            u = unit_of(dm, s, text)
-            if u is None or u in assigned:
-                raise PolicyError(f"the policy network's order {text!r} isn't for one of our units")
-            assigned[u] = self._match(dm, text, allowed[u])
-        missing = [s.unit_label(u) for u in units if u not in assigned]
-        if missing:
-            raise PolicyError(f"the policy network gave no order for {', '.join(missing)}")
-        notes.append("policy network: " + ", ".join(best["orders"]))
-        orders = [assigned[u] for u in units]
-        wanted = {m.parent(o.to) for o in orders if o.type == "Move"}
-        return Plan(orders=orders, notes=notes, wanted=wanted)
+                u = unit_of(dm, s, text)
+                if u is None or u in orders:
+                    raise PolicyError(f"the policy network's order {text!r} isn't for one of our units")
+                orders[u] = self._match(dm, text, allowed[u])
+            missing = [s.unit_label(u) for u in units if u not in orders]
+            if missing:
+                raise PolicyError(f"the policy network gave no order for {', '.join(missing)}")
+            value = sample["logprob"] + bonus(orders)
+            if best_value is None or value > best_value:
+                best, best_value, best_texts = orders, value, sample["orders"]
+        notes.append("policy network: " + ", ".join(best_texts))
+        plan_orders = [best[u] for u in units]
+        broken = []
+        for po in rel.promised_orders:
+            u = next((u for u in units if m.parent(u.terr) == po.unit), None)
+            if u is None or not keeps(s, best[u], po):
+                broken.append(f"{m.country_name(po.country)} asked for {po.action} by our unit in {m.name(po.unit)}"
+                              + (f" (\"{po.source}\")" if po.source else "")
+                              + (f": we order {best[u].describe(s)}" if u else ": we have no unit there"))
+        wanted = {m.parent(o.to) for o in plan_orders if o.type == "Move"}
+        return Plan(orders=plan_orders, notes=notes, wanted=wanted, broken=broken)
 
     # ------------------------------------------------------------------ retreats
     def _retreats(self, dm: DipNetMap) -> Plan:
@@ -183,7 +242,7 @@ class PolicyPlanner:
         units = s.my_retreating_units
         if not units:
             return Plan(orders=[])
-        blocked = set(self.rel.dmz) | self._friendly_ground()
+        blocked = set(self.rel.dmz) | self._spared_ground()
         allowed = {u: [o for o in retreat_options(s, u) if o.type == "Disband" or m.parent(o.to) not in blocked]
                    for u in units}
         resp = self._ask(dm, [o for opts in allowed.values() for o in opts])
@@ -234,5 +293,5 @@ def make_planner(kind: str, state: GameState, relations: Relations, seed: int | 
     if kind == "policy":
         if client is None:
             raise PolicyError("this bot uses the policy planner but no policy service is configured ([policy] url)")
-        return PolicyPlanner(state, relations, client, settings=settings)
+        return PolicyPlanner(state, relations, client, settings=settings, seed=seed)
     raise ValueError(f"unknown planner {kind!r}; expected one of {', '.join(PLANNERS)}")

@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .llm import LLM, LLMError
@@ -21,22 +22,33 @@ from .memory import Agreement, GameMemory
 from .orders import Order, unit_options
 from .personas import Persona, resolve
 from .state import GameState
-from .strategy import Plan, Relations
+from .strategy import ORDER_ACTIONS, Plan, Planner, Relations, order_for
 
 log = logging.getLogger(__name__)
 
-PROPOSAL_TYPES = ("peace", "alliance", "dmz", "support_request", "support_offer", "move_request", "draw",
+PROPOSAL_TYPES = ("peace", "alliance", "dmz", "support_request", "support_offer", "order", "directive", "draw",
                   "question", "threat", "other")
+DIRECTIVE_ACTIONS = ("attack", "avoid", "take", "defend", "cancel")
 
 
 @dataclass
 class Proposal:
     type: str
     territories: list[int] = field(default_factory=list)
-    frm: int | None = None
+    frm: int | None = None      # supports: the supported unit; orders: the unit our unit supports or convoys
     to: int | None = None
     against: int | None = None
-    text: str = ""
+    text: str = ""              # the message it came from, in the sender's own words
+    unit: int | None = None     # orders: our unit (None: whichever of ours can do it)
+    action: str | None = None   # orders: one of strategy.ORDER_ACTIONS; directives: one of DIRECTIVE_ACTIONS
+    exclusive: bool = False     # attack directives: that power only ("attack Italy only")
+
+
+def as_order(p: Proposal) -> Proposal:
+    """The older "move_request" (frm = our unit, to = destination or None to hold) as an order."""
+    if p.type == "move_request":
+        return Proposal("order", unit=p.frm, action="move" if p.to else "hold", to=p.to)
+    return p
 
 
 @dataclass
@@ -54,6 +66,7 @@ class Decision:
     accepted: bool
     reason: str
     redundant: bool = False     # it was already agreed: nothing new to answer
+    orders: list[str] = field(default_factory=list)   # the orders we promised, described for the reply
 
 
 # ---------------------------------------------------------------------- briefing text
@@ -89,48 +102,140 @@ def relations_brief(state: GameState, memory: GameMemory, focus: int | None = No
             out.append(f"you promised {who} to support {what} this turn")
         elif a.kind == "their_support":
             out.append(f"{who} promised to support your {m.name(a.frm)} -> {m.name(a.to)}")
+        elif a.kind == "directive":
+            out.append(f"{who} asked you to {directive_text(state, a.action, a.against, a.territories, a.exclusive)}"
+                       " until they say otherwise, and you agreed")
+        elif a.kind == "order" and a.frm is not None:
+            out.append(f"{who} asked you to {order_text(state, a.action or ('move' if a.to else 'hold'), a.frm, a.to, a.helped)}"
+                       " this turn, and you agreed")
     for c in memory.enemies:
         if focus is None or c == focus:
             out.append(f"{m.country_name(c)} has attacked you and is not to be trusted")
     return "; ".join(out) if out else "no agreements yet"
 
 
+def order_text(state: GameState, action: str | None, unit: int | None, to: int | None, helped: int | None) -> str:
+    """An order for one of our units in words: "move our unit in Rumania to Budapest"."""
+    n = state.map.name
+    who = f"our unit in {n(unit)}" if unit else "one of our units"
+    if action == "hold":
+        return f"hold {who}"
+    if action == "leave":
+        return f"move {who} out"
+    if action == "support":
+        what = f"{n(helped)} -> {n(to)}" if to else f"{n(helped)} to hold"
+        return f"have {who} support {what}"
+    if action == "convoy":
+        return f"have {who} convoy {n(helped)} -> {n(to)}"
+    return f"move {who} to {n(to)}" if to else f"move {who}"
+
+
+def directive_text(state: GameState, action: str | None, against: int | None, territories: list[int],
+                   exclusive: bool = False) -> str:
+    """A standing goal in words: "attack Italy and leave everyone else alone"."""
+    m = state.map
+    who = m.country_name(against) if against else "them"
+    places = " and ".join(m.name(t) for t in territories) or "there"
+    if action == "attack":
+        return f"attack {who}" + (" and leave everyone else alone" if exclusive else "")
+    if action == "avoid":
+        return f"leave {who} alone"
+    if action == "take":
+        return f"take {places}"
+    if action == "defend":
+        return f"defend {places}"
+    if action == "cancel":
+        return "call off " + (f"the attack on {who}" if against else f"what they asked about {places}"
+                              if territories else "everything they asked for earlier")
+    return "do as they ask"
+
+
 # ---------------------------------------------------------------------- understanding
-EXTRACT_SYSTEM = """You read messages between players of the board game Diplomacy and extract what they propose.
+EXTRACT_SYSTEM = """You read messages between players of the board game Diplomacy and extract what the sender proposes or asks for.
+You are given the board (whose units are where), the recent conversation, and the new message.
 Reply with a JSON object only, in this form:
 {"summary": "<one sentence: what the sender wants>",
  "needs_reply": true or false,
  "answer_to_our_proposal": "accept" or "partial" or "reject" or "none",
  "accepted_kinds": ["peace", "dmz", "alliance"],
- "proposals": [{"type": "<type>", "territories": ["<territory>", ...], "from": "<territory>", "to": "<territory>", "against": "<country>"}]}
+ "proposals": [{"type": "<type>", "unit": "<territory>", "action": "<action>", "from": "<territory>", "to": "<territory>", "territories": ["<territory>", ...], "against": "<country>", "exclusive": true or false}]}
 Types:
+- "order": they tell us what one of OUR units should do (check "Your units" on the board). One proposal per unit.
+  "unit" = where our unit is. "action" is one of:
+    "move": "to" = where it goes
+    "hold": it stays where it is
+    "leave": it moves out of where it is, anywhere ("move out of Denmark", "get out of there")
+    "support": "from" = where the supported unit is (ours or anyone's), "to" = where that unit moves (leave "to" empty for a support to hold)
+    "convoy": "from" = where the convoyed army is, "to" = its destination
+  If they don't say which of our units should give a support or convoy, leave "unit" empty.
+- "directive": a general goal for our units rather than an order for one unit. "action" is one of:
+    "attack": go after a power ("against" = the power). "exclusive": true if they say to attack only that power
+    "avoid": leave a power alone ("against" = the power)
+    "take": capture places ("territories")
+    "defend": hold on to places ("territories")
+    "cancel": call off an earlier goal ("against" or "territories" say which; leave both empty for all of them)
+- "support_request": they ask us to support THEIR OWN unit without saying which of our units should. "from" = their unit, "to" = where it moves (empty for a hold)
+- "support_offer": they offer that THEY will support OUR unit. "from" = our unit, "to" = where it moves
 - "peace": non-aggression, ceasefire, truce, promise not to attack each other
 - "alliance": working together, usually against a common enemy (put the enemy in "against")
 - "dmz": keep a territory empty / neither side moves into it / "stay out of X" (list it in "territories")
-- "support_request": they ask US to support THEIR unit. "from" = where their unit is, "to" = where it moves (leave "to" empty for a support to hold)
-- "support_offer": they offer to support OUR unit. "from" = where our unit is, "to" = where it moves
-- "move_request": they ask us to move one of OUR units somewhere, or to keep it where it is. "from" = where our unit is, "to" = where they want it to go (leave "to" empty if they want it to hold). "Stay out of X" is a dmz, not a move_request
 - "draw": they propose ending the game in a draw
 - "question": they ask a question that should be answered
 - "threat": they threaten us
 - "other": anything else
 Only include fields that apply. Use plain territory names (e.g. "Burgundy", "North Sea", "Spain (North Coast)").
-Players often write three-letter abbreviations ("Bur", "rum", "A Mun - Ruh"); the full name follows each one in
-brackets, e.g. "give me rum (Rumania)" asks for the territory Rumania. Answer with the full names.
+Players write orders tersely: "A-B", "A - B" and "A to B" all mean the unit in A moves to B, so "swe-fin, nwy-nth" is two
+moves, not demilitarised zones. They also write three-letter abbreviations ("Bur", "rum"); the full name follows each
+one in brackets, e.g. "give me rum (Rumania)" asks for the territory Rumania. Answer with the full names.
+Read the new message in the light of the conversation: a short reply such as "all of them" completes what we last asked
+them, and a correction ("I said X, not Y") replaces their earlier request, so return the corrected request.
 needs_reply is false only for short acknowledgements like "ok" or "thanks".
 answer_to_our_proposal says whether the message agrees to what we last proposed to them (if we proposed anything):
 "accept" if they agree to all of it, "partial" if they agree to only some of it (then list the kinds they agreed to in
 accepted_kinds, using the proposal types above), "reject" if they refuse, "none" if they don't answer it."""
 
-EXTRACT_EXAMPLE_USER = ('We are France. Message from Germany: "Let\'s keep Burgundy empty this year. Also, could you '
-                        'support my army in Ruhr into Belgium? I won\'t attack you."')
-EXTRACT_EXAMPLE_ASSISTANT = ('{"summary": "Germany wants Burgundy demilitarised, French support for Ruhr to Belgium, '
-                             'and peace.", "needs_reply": true, "answer_to_our_proposal": "none", "proposals": [{"type": "dmz", "territories": '
-                             '["Burgundy"]}, {"type": "support_request", "from": "Ruhr", "to": "Belgium"}, '
-                             '{"type": "peace"}]}')
+EXTRACT_EXAMPLES = [
+    ('We are France.\nYour units: A Paris, A Marseilles, F Brest.\nGermany\'s units: A Ruhr, A Munich, F Kiel.\n'
+     'New message from Germany: "Let\'s keep Burgundy empty this year. Also, could you support my army in Ruhr into '
+     'Belgium? I won\'t attack you."',
+     '{"summary": "Germany wants Burgundy demilitarised, French support for Ruhr to Belgium, and peace.", '
+     '"needs_reply": true, "answer_to_our_proposal": "none", "proposals": [{"type": "dmz", "territories": '
+     '["Burgundy"]}, {"type": "support_request", "from": "Ruhr", "to": "Belgium"}, {"type": "peace"}]}'),
+    ('We are Italy.\nYour units: A Rumania, A Trieste, F Naples, F Greece.\nRussia\'s units: A Galicia, F Sevastopol.\n'
+     'Recent messages between us (oldest first):\nRussia: get out of the balkans\n'
+     'Italy: Happy to help, but which units do you mean?\n'
+     'New message from Russia: "all of them. and rum (Rumania)-bud (Budapest), use tri (Trieste) to support it"',
+     '{"summary": "Russia wants our Balkan units out, and Rumania to Budapest supported by Trieste.", '
+     '"needs_reply": true, "answer_to_our_proposal": "none", "proposals": [{"type": "order", "unit": "Greece", '
+     '"action": "leave"}, {"type": "order", "unit": "Rumania", "action": "move", "to": "Budapest"}, {"type": "order", '
+     '"unit": "Trieste", "action": "support", "from": "Rumania", "to": "Budapest"}]}'),
+    ('We are Austria.\nYour units: A Trieste, A Vienna, F Smyrna.\nItaly\'s units: A Venice, F Naples.\n'
+     'New message from Russia: "attack italy only, and take ven (Venice)"',
+     '{"summary": "Russia wants us to attack Italy and nobody else, and to take Venice.", "needs_reply": true, '
+     '"answer_to_our_proposal": "none", "proposals": [{"type": "directive", "action": "attack", "against": "Italy", '
+     '"exclusive": true}, {"type": "directive", "action": "take", "territories": ["Venice"]}]}'),
+]
 
-_UNIT = r"(?:(?:my|your|the|our)\s+)?(?:(?:army|fleet|unit|a|f)\s+)?(?:(?:in|at|from)\s+)?"
-_TERR = r"([A-Za-z][A-Za-z.\- ]{1,30}?(?:\s*\((?:north|south|east|west) coast\))?)"
+# what may stand between the two territories of a move: "Mun-Bur", "Mun - Bur", "Mun -> Bur", "Mun to Bur"
+_MOVE_GAP = re.compile(r"\s*(?:-+>?|–|—|→|=>|>|\bto\b|\binto\b|\bmoves? to\b)\s*", re.I)
+_SUPPORT = re.compile(r"\bsupport(?:s|ing)?\b|(?<![\w'])s(?![\w'])", re.I)
+_CONVOY = re.compile(r"\bconvoy(?:s|ing)?\b|(?<![\w'])c(?![\w'])", re.I)
+_HOLD = re.compile(r"\bhold(?:s|ing)?\b|(?<![\w'])h(?![\w'])", re.I)
+_LEAVE = re.compile(r"\b(?:(?:move|get|pull|go|clear)\s+out(?:\s+of)?|leave|vacate|evacuate|withdraw(?:\s+from)?)\b",
+                    re.I)
+_WITH = re.compile(r"\b(?:with|using|from|by)\b", re.I)
+_NEGATION = re.compile(r"\b(?:don'?t|do not|never|won'?t|not|nor)\b", re.I)
+_OFFER = re.compile(r"\b(?:i|we)(?:'ll| will| can| could| am going to| are going to| shall)\s+support", re.I)
+_DMZ = re.compile(r"\b(?:dmz|demilitari[sz]ed?|stay out of|keep out of|keep .* empty|leave .* empty|"
+                  r"don'?t move (?:in)?to|not move (?:in)?to|won'?t move (?:in)?to)\b", re.I)
+# a sentence ends at . ? ! (but not the dot in "St. Petersburg"); clauses at , ; "and" "then" "also"
+_SPLIT = re.compile(r"[,;\n?!]|(?<![Ss]t)\.(?=\s|$)|\band\b|\bthen\b|\balso\b|\bplus\b", re.I)
+REGIONS = {
+    "balkans": ["Serbia", "Bulgaria", "Rumania", "Greece", "Albania"],
+    "scandinavia": ["Norway", "Sweden", "Denmark", "Finland"],
+    "low countries": ["Holland", "Belgium"],
+    "iberia": ["Spain", "Portugal"],
+}
 
 
 def _find_terrs(state: GameState, text: str) -> list[int]:
@@ -138,36 +243,146 @@ def _find_terrs(state: GameState, text: str) -> list[int]:
     return [tid for _, _, tid, _ in state.map.mentions(text)]
 
 
+def parse_orders(state: GameState, text: str) -> list[Proposal]:
+    """Orders written out in the message, read without a language model: "rum-bud", "move Paris to Picardy",
+    "support rum-bud with tri", "hold bla", "move out of Denmark", "nth convoys lon-bel".
+
+    Returns "order" proposals for our own units, "support_request" for a support of someone else's unit that
+    doesn't say which of ours should give it, and "support_offer" for "I will support ...". Anything about a unit
+    that isn't ours (other than a support) is left alone: "I'll move Mun-Bur" is their plan, not a request."""
+    m = state.map
+
+    def ours(t: int | None) -> bool:
+        u = state.unit_at(t) if t is not None else None
+        return bool(u and u.country == state.me)
+
+    props: list[Proposal] = []
+    carry = None                    # "hold bur and par": the action carries over to a bare list of our units
+    for seg in _SPLIT.split(text):
+        if not seg or not seg.strip():
+            continue
+        if _NEGATION.search(seg) or _DMZ.search(seg):
+            carry = None
+            continue
+        hits = m.mentions(seg)
+        terrs = [m.parent(tid) for _, _, tid, _ in hits]
+        pairs = [(i, i + 1) for i in range(len(hits) - 1)
+                 if _MOVE_GAP.fullmatch(seg[hits[i][1]:hits[i + 1][0]])]
+        regions = [m.parent(t) for name, members in REGIONS.items() if re.search(rf"\b{name}\b", seg, re.I)
+                   for t in (m.find(x) for x in members) if t is not None]
+        sup, conv = _SUPPORT.search(seg), _CONVOY.search(seg)
+        if (sup or conv) and terrs:
+            kw = sup or conv
+            action = "support" if sup else "convoy"
+            if pairs:
+                i, j = pairs[0]
+                helped, to = terrs[i], terrs[j]
+                others = [t for k, t in enumerate(terrs) if k not in (i, j)]
+            else:
+                if action == "convoy":
+                    continue
+                helped, to = None, None
+                w = _WITH.search(seg, kw.end())
+                before = [t for (st, _, _, _), t in zip(hits, terrs) if st < kw.start()]
+                after = [t for (st, _, _, _), t in zip(hits, terrs) if st > kw.end() and (not w or st < w.start())]
+                later = [t for (st, _, _, _), t in zip(hits, terrs) if w and st > w.end()]
+                helped = after[0] if after else None
+                others = before + later
+                if helped is None:
+                    continue
+            supporter = next((t for t in others if ours(t)), None)
+            if supporter is not None:
+                props.append(Proposal("order", unit=supporter, action=action, frm=helped, to=to))
+            elif _OFFER.search(seg) and action == "support":
+                props.append(Proposal("support_offer", frm=helped, to=to))
+            elif ours(helped):
+                props.append(Proposal("order", unit=None, action=action, frm=helped, to=to))
+            elif action == "support":
+                props.append(Proposal("support_request", frm=helped, to=to))
+            carry = None
+            continue
+        leave = _LEAVE.search(seg)
+        if leave:
+            targets = [t for (st, _, _, _), t in zip(hits, terrs) if st > leave.start()] + regions
+            props += [Proposal("order", unit=t, action="leave", territories=sorted(set(regions)) if t in regions else [])
+                      for t in dict.fromkeys(targets) if ours(t)]
+            carry = "leave"
+            continue
+        if pairs:
+            props += [Proposal("order", unit=terrs[i], action="move", to=terrs[j]) for i, j in pairs if ours(terrs[i])]
+            carry = None
+            continue
+        action = "hold" if _HOLD.search(seg) else carry
+        if action:
+            props += [Proposal("order", unit=t, action=action) for t in dict.fromkeys(terrs + regions) if ours(t)]
+            carry = action
+    return props
+
+
+_ATTACK = re.compile(r"\b(?:attack(?:ing)?|go(?:ing)? after|move against|moving against|turn on|invade|stab|"
+                     r"declare war on|war (?:on|with|against)|fight)\s+(?:only\s+|just\s+)?(?:the\s+)?([A-Za-z]+)",
+                     re.I)
+_AVOID = re.compile(r"\b(?:leave|spare|stay away from|make peace with)\s+(?:the\s+)?([A-Za-z]+)", re.I)
+_ONLY = re.compile(r"\bonly\b|\bjust\b|\b(?:nobody|no one|noone|anyone|anybody) else\b|"
+                   r"\bleave (?:everyone|everybody|the rest|the others)(?: else)? alone\b", re.I)
+_TOO = re.compile(r"\b(?:too|also|as well)\b", re.I)
+_TAKE = re.compile(r"\b(?:take|capture|grab|seize|conquer)\b", re.I)
+_DEFEND = re.compile(r"\b(?:defend|protect|guard|hold on to|hold onto)\b", re.I)
+_CANCEL = re.compile(r"\b(?:cancel|call off|forget (?:it|that|about)|never ?mind|scrap that)\b", re.I)
+
+
+def parse_directives(state: GameState, text: str) -> list[Proposal]:
+    """Standing goals in plain words, read without a language model: "attack Italy only", "don't attack Austria",
+    "stop attacking Italy", "take Belgium", "defend Munich", "forget that"."""
+    m = state.map
+    props: list[Proposal] = []
+    exclusive = bool(_ONLY.search(text))
+    for mm in _ATTACK.finditer(text):
+        before = text[:mm.start()]
+        if re.search(r"\b(?:i|we)(?:'ll| will|'m going to| am going to| are going to| shall| plan to)\s*$",
+                     before, re.I):
+            continue                    # their own plan, not something they ask of us
+        # "attack Italy and Germany", "attack Italy, France or Turkey"
+        names, rest = [mm.group(1)], text[mm.end():]
+        while (more := re.match(r"\s*(?:,|\band\b|&|\bor\b)\s*(?:the\s+)?([A-Za-z]+)", rest, re.I)) and \
+                m.country_id(more.group(1)):
+            names.append(more.group(1))
+            rest = rest[more.end():]
+        for name in names:
+            cid = m.country_id(name)
+            if not cid or cid == state.me:
+                continue
+            if re.search(r"\b(?:stop|quit|no more)\s*$", before, re.I):
+                props.append(Proposal("directive", action="cancel", against=cid))
+            elif re.search(r"(?:\bdon'?t|\bdo not|\bnever|\bnot)\s*$", before, re.I):
+                props.append(Proposal("directive", action="avoid", against=cid))
+            else:
+                props.append(Proposal("directive", action="attack", against=cid, exclusive=exclusive))
+    for mm in _AVOID.finditer(text):
+        cid = m.country_id(mm.group(1))
+        if cid and cid != state.me and not any(p.against == cid for p in props):
+            props.append(Proposal("directive", action="avoid", against=cid))
+    for seg in _SPLIT.split(text):
+        if not seg or not seg.strip() or _NEGATION.search(seg):
+            continue
+        for rx, action in ((_TAKE, "take"), (_DEFEND, "defend")):
+            kw = rx.search(seg)
+            if kw:
+                places = [m.parent(tid) for st, _, tid, _ in m.mentions(seg) if st > kw.start()]
+                if places:
+                    props.append(Proposal("directive", action=action, territories=sorted(set(places))))
+    if _CANCEL.search(text) and not any(p.action == "cancel" for p in props):
+        cid = next((m.country_id(w) for w in re.findall(r"[A-Za-z]+", text) if m.country_id(w)), None)
+        places = sorted({m.parent(t) for t in _find_terrs(state, text)}) if cid is None else []
+        props.append(Proposal("directive", action="cancel", against=cid, territories=places))
+    return props
+
+
 def regex_interpret(state: GameState, text: str) -> list[Proposal]:
     """Keyword fallback for when the model is unavailable or misses something explicit."""
     m = state.map
     t = text.lower()
-    props: list[Proposal] = []
-    sup = re.search(r"support\s+" + _UNIT + _TERR + r"\s*(?:to|into|->|-|moving to|move to|attack(?:ing)?)\s+"
-                    + _TERR + r"(?=[\s.,!?;]|$)", t)
-    if sup:
-        a, b = m.find(sup.group(1)), m.find(sup.group(2))
-        if a and b:
-            kind = "support_offer" if re.search(r"\b(i|we)('ll| will| can| could)\s+support", t) else "support_request"
-            props.append(Proposal(kind, frm=m.parent(a), to=m.parent(b)))
-    else:
-        sh = re.search(r"support\s+" + _UNIT + _TERR + r"\s*(?:to\s+)?hold", t)
-        if sh and m.find(sh.group(1)):
-            props.append(Proposal("support_request", frm=m.parent(m.find(sh.group(1)))))
-    if not sup:
-        mv = re.search(r"\b(?:move|send|take|bring)\s+" + _UNIT + _TERR + r"\s*(?:to|into|->|-)\s+" + _TERR
-                       + r"(?=[\s.,!?;]|$)", t)
-        hd = None if mv else re.search(r"\bhold\s+" + _UNIT + _TERR + r"(?=[\s.,!?;]|$)", t)
-        if mv:
-            a, b = m.find(mv.group(1)), m.find(mv.group(2))
-            u = state.unit_at(a) if a else None
-            if u and b and u.country == state.me:       # only a request about one of our own units
-                props.append(Proposal("move_request", frm=m.parent(a), to=m.parent(b)))
-        elif hd:
-            a = m.find(hd.group(1))
-            u = state.unit_at(a) if a else None
-            if u and u.country == state.me:
-                props.append(Proposal("move_request", frm=m.parent(a)))
+    props = parse_orders(state, text) + parse_directives(state, text)
     if re.search(r"\b(peace|non[- ]?aggression|ceasefire|cease-fire|truce|won'?t attack|not attack|friends)\b", t):
         props.append(Proposal("peace"))
     if re.search(r"\b(alliance|ally|allies|allied|team up|work together|join forces)\b", t):
@@ -176,8 +391,7 @@ def regex_interpret(state: GameState, text: str) -> list[Proposal]:
         if mm:
             against = m.country_id(mm.group(1))
         props.append(Proposal("alliance", against=against))
-    if re.search(r"\b(dmz|demilitari[sz]ed?|stay out of|keep out of|keep .* empty|leave .* empty|"
-                 r"don'?t move (?:in)?to|not move (?:in)?to|won'?t move (?:in)?to)\b", t):
+    if _DMZ.search(t):
         terrs = [m.parent(x) for x in _find_terrs(state, text)]
         if terrs:
             props.append(Proposal("dmz", territories=sorted(set(terrs))))
@@ -190,12 +404,16 @@ def regex_interpret(state: GameState, text: str) -> list[Proposal]:
 
 class Negotiator:
     def __init__(self, llm: LLM | None, state: GameState, memory: GameMemory, persona: Persona | str | None = None,
-                 rng: random.Random | None = None):
+                 rng: random.Random | None = None, plan_seed: int | None = None,
+                 plan_with: Callable[[Relations], Plan] | None = None):
         self.llm = llm
         self.s = state
         self.mem = memory
         self.persona = persona if isinstance(persona, Persona) else resolve(persona)
         self.rng = rng or random.Random()
+        self.plan_seed = plan_seed      # the seed the bot plans with, so a plan we describe is the one it orders
+        # the bot's own planner (policy network or heuristic); the heuristic one when not given
+        self.plan_with = plan_with or (lambda rel: Planner(self.s, rel, seed=self.plan_seed).plan())
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -216,6 +434,22 @@ class Negotiator:
         return self.s.map.parent(tid) if tid else None
 
     # ------------------------------------------------------------------ understanding
+    def _extract_prompt(self, sender: int, text: str) -> str:
+        """The board, the recent conversation with the sender and their new message, for the model to read."""
+        m = self.s.map
+        lines = [f"We are {self.me_name}.", board_brief(self.s, focus=sender)]
+        convo = self.mem.conversation(sender, 9)
+        if convo and convo[-1]["text"] == text and convo[-1]["from"] == m.country_name(sender):
+            convo = convo[:-1]          # the new message itself is already in the conversation
+        if convo[-8:]:
+            lines.append("Recent messages between us (oldest first):")
+            lines += [f"{c['from']}: {m.expand_abbreviations(c['text'])}" for c in convo[-8:]]
+        pending = self.mem.pending.get(str(sender))
+        if pending:
+            lines.append(f"Our last proposal to them: \"{pending.get('text', '')}\"")
+        lines.append(f"New message from {m.country_name(sender)}: \"{m.expand_abbreviations(text)}\"")
+        return "\n".join(lines)
+
     def interpret(self, sender: int, text: str) -> Interpretation:
         props: list[Proposal] = []
         summary = text[:120]
@@ -224,18 +458,12 @@ class Negotiator:
         accepted_kinds: list[str] = []
         pending = self.mem.pending.get(str(sender))
         if self.llm:
-            context = ""
-            if pending:
-                context = f" Our last message to them was: \"{pending.get('text', '')}\"."
+            messages = [{"role": "system", "content": EXTRACT_SYSTEM}]
+            for user, assistant in EXTRACT_EXAMPLES:
+                messages += [{"role": "user", "content": user}, {"role": "assistant", "content": assistant}]
+            messages.append({"role": "user", "content": self._extract_prompt(sender, text)})
             try:
-                data = self.llm.chat_json([
-                    {"role": "system", "content": EXTRACT_SYSTEM},
-                    {"role": "user", "content": EXTRACT_EXAMPLE_USER},
-                    {"role": "assistant", "content": EXTRACT_EXAMPLE_ASSISTANT},
-                    {"role": "user", "content": f"We are {self.me_name}.{context} Message from "
-                                                f"{self.s.map.country_name(sender)}: "
-                                                f"\"{self.s.map.expand_abbreviations(text)}\""},
-                ], max_tokens=350)
+                data = self.llm.chat_json(messages, max_tokens=700)
                 summary = str(data.get("summary") or summary)
                 needs_reply = bool(data.get("needs_reply", True))
                 answer = str(data.get("answer_to_our_proposal") or "none").lower()
@@ -244,29 +472,51 @@ class Negotiator:
                     if not isinstance(p, dict):
                         continue
                     kind = str(p.get("type", "other")).lower().strip()
-                    if kind not in PROPOSAL_TYPES:
+                    if kind not in PROPOSAL_TYPES + ("move_request",):
                         kind = "other"
                     terrs = [self._resolve_terr(x) for x in (p.get("territories") or []) if isinstance(x, str)]
                     against = p.get("against")
-                    props.append(Proposal(
+                    action = str(p.get("action") or "").lower().strip() or None
+                    allowed = DIRECTIVE_ACTIONS if kind == "directive" else ORDER_ACTIONS
+                    props.append(as_order(Proposal(
                         type=kind,
                         territories=[x for x in terrs if x],
                         frm=self._resolve_terr(p.get("from")),
                         to=self._resolve_terr(p.get("to")),
                         against=self.s.map.country_id(against) if isinstance(against, str) else None,
-                    ))
+                        unit=self._resolve_terr(p.get("unit")),
+                        action=action if action in allowed else None,
+                        # a small model reads "only" into "leave my stuff alone": the words must say it
+                        exclusive=p.get("exclusive") is True and bool(_ONLY.search(text)),
+                    )))
             except LLMError as exc:
                 log.warning("Could not interpret message with the model: %s", exc)
-        # explicit orders in the text beat a model's misreading; keywords cover a missing model, or a model that
-        # summarised the message but returned no proposals
+        # Orders written out in the text are read exactly, and beat the model's reading of them (a small model
+        # turns "swe-fin, nwy-nth" into demilitarised zones). Keywords also cover a missing model, or a model that
+        # summarised the message but returned no proposals.
+        written = parse_orders(self.s, text)
+        if written:
+            dmz_words = bool(_DMZ.search(text))
+            mentioned = {self.s.map.parent(t) for t in _find_terrs(self.s, text)}
+            covered = {p.unit for p in written} | {p.frm for p in written} | mentioned
+            # the model's orders for units the written ones don't mention ("rum-bud, the rest hold") still count
+            props = [p for p in props if (p.type == "order" and p.unit is not None and p.unit not in covered)
+                     or (p.type not in ("order", "support_request", "support_offer")
+                         and (p.type != "dmz" or dmz_words))] + written
+        # goals in plain words ("attack Italy only"): a small model reads these as threats
+        for d in parse_directives(self.s, text):
+            props = [p for p in props if p.type != "threat"]
+            same = next((p for p in props if p.type == "directive" and p.action == d.action
+                         and p.against == d.against and set(p.territories) == set(d.territories)), None)
+            if same:
+                same.exclusive |= d.exclusive
+            else:
+                props.append(d)
         model_found_nothing = all(p.type in ("other", "question") for p in props)
         for rp in regex_interpret(self.s, text):
-            if rp.type in ("support_request", "support_offer"):
-                props = [p for p in props if p.type not in ("support_request", "support_offer")] + [rp]
-            elif rp.type == "move_request":
-                if not any(p.type == "move_request" and p.frm for p in props):
-                    props = [p for p in props if p.type != "move_request"] + [rp]
-            elif not any(p.type == rp.type for p in props):
+            if rp.type in ("order", "support_request", "support_offer", "directive"):
+                continue                # already handled above
+            if not any(p.type == rp.type for p in props):
                 if self.llm is None or model_found_nothing or rp.type in ("peace", "alliance", "dmz", "draw"):
                     props.append(rp)
         if len(props) > 1:
@@ -274,6 +524,8 @@ class Negotiator:
         t = text.lower()
         yes = re.search(r"\b(yes|agreed|agree|deal|sounds good|sure|accept|happy to|of course|ok(ay)?)\b", t)
         no = re.search(r"\b(no|not|decline|refuse|reject|can'?t|won'?t|however|but)\b", t)
+        if written and answer in ("accept", "partial") and not yes:
+            answer = "none"         # a message of orders isn't an answer to what we proposed
         if pending and answer not in ("accept", "partial", "reject"):
             if yes and no:
                 answer = "partial"
@@ -291,6 +543,8 @@ class Negotiator:
                               and not re.search(r"(no|not|won'?t|refuse|decline)[^.,;]{0,25}(" + rx + ")", t)]
         if not props and answer == "none":
             props.append(Proposal("other"))
+        for p in props:
+            p.text = text
         return Interpretation(summary=summary, proposals=props, needs_reply=needs_reply, answer_to_ours=answer,
                               accepted_kinds=accepted_kinds)
 
@@ -340,7 +594,15 @@ class Negotiator:
         s, m = self.s, self.s.map
         decisions: list[Decision] = []
         wanted = plan.wanted if plan else set()
-        for p in interp.proposals:
+        # calling off an old goal comes before taking up a new one ("never mind Italy, hit Turkey instead")
+        for p in sorted(interp.proposals, key=lambda p: not (p.type == "directive" and p.action == "cancel")):
+            p = as_order(p)
+            if p.type == "directive" and not self.persona.obedient:
+                if p.action == "attack" and p.against is not None:
+                    p = Proposal("alliance", against=p.against, text=p.text)   # weighed like any alliance
+                else:
+                    decisions.append(Decision(p, False, "we keep our own counsel on where our units go"))
+                    continue
             if self._already_agreed(sender, p):
                 decisions.append(Decision(p, True, "already agreed", redundant=True))
                 continue
@@ -408,7 +670,7 @@ class Negotiator:
             elif p.type == "threat":
                 self.mem.adjust_trust(sender, -0.1)
                 decisions.append(Decision(p, False, "we won't be intimidated"))
-            elif p.type == "move_request":
+            elif p.type == "order":
                 decisions.append(Decision(p, False, "we keep our own counsel on where our units go"))
             else:
                 decisions.append(Decision(p, True, "respond politely"))
@@ -450,11 +712,18 @@ class Negotiator:
             return Decision(p, True, "we will keep out of " + ", ".join(m.name(t) for t in p.territories)
                             + " (and move out if we are there)")
         if p.type == "support_request":
+            their = s.unit_at(p.frm) if p.frm is not None else None
+            if their and their.country == s.me:
+                # "support Rum-Bud" about our own unit: an order for whichever of our units can give it
+                return self._decide_order(Proposal("order", action="support", frm=p.frm, to=p.to, text=p.text),
+                                          sender)
             return self._decide_support(sender, p, obedient=True)
         if p.type == "support_offer":
             return self._take_offer(sender, p)
-        if p.type == "move_request":
-            return self._decide_move(p, sender)
+        if p.type == "order":
+            return self._decide_order(p, sender)
+        if p.type == "directive":
+            return self._decide_directive(p, sender)
         if p.type == "draw":
             self.mem.draw_voted = True
             return Decision(p, True, "we will vote for the draw")
@@ -462,39 +731,132 @@ class Negotiator:
             return Decision(p, True, "we don't want trouble and will go along with them")
         return Decision(p, True, "respond helpfully")
 
-    def _decide_move(self, p: Proposal, sender: int) -> Decision:
-        """They asked us to move one of our units (or hold it): promise it if the rules allow."""
+    def _decide_directive(self, p: Proposal, sender: int) -> Decision:
+        """A standing goal ("attack Italy only", "take Belgium"): adopt it until they call it off. Goals only weigh
+        the planner's choices; an order they give for a unit still comes first."""
         s, m = self.s, self.s.map
+        action = p.action
+        theirs = [a for a in self.mem.agreements if a.kind == "directive" and a.country == sender]
+        if action == "cancel":
+            gone = [a for a in theirs if (p.against is None and not p.territories)
+                    or (p.against is not None and a.against == p.against)
+                    or (set(p.territories) & set(a.territories))]
+            if not gone:
+                return Decision(p, False, "they have no standing instruction like that to call off")
+            self.mem.agreements = [a for a in self.mem.agreements if not any(a is g for g in gone)]
+            if self.mem.target in {a.against for a in gone if a.action == "attack"}:
+                self.mem.target = None
+            return Decision(p, True, "we will no longer " + "; ".join(
+                directive_text(s, a.action, a.against, a.territories, a.exclusive) for a in gone))
+        if action in ("attack", "avoid"):
+            if p.against is None or p.against not in s.members:
+                return Decision(p, False, "it isn't clear which power they mean")
+            if p.against == s.me:
+                return Decision(p, False, "they named us")
+        elif action in ("take", "defend"):
+            if not p.territories:
+                return Decision(p, False, "it isn't clear which places they mean")
+        else:
+            return Decision(p, False, "it isn't clear what they want us to do")
+
+        def overridden(a) -> bool:
+            if a.source == p.text and a.made_turn == s.turn:
+                return False            # the same message: "attack Italy and France"
+            if action == "attack":
+                return (a.action == "attack" and not _TOO.search(p.text)) or \
+                    (a.action == "avoid" and a.against == p.against)
+            if action == "avoid":
+                return a.action == "attack" and a.against == p.against
+            return a.action == action and set(a.territories) == set(p.territories)
+        self.mem.agreements = [a for a in self.mem.agreements
+                               if not (a.kind == "directive" and a.country == sender and overridden(a))]
+        if action == "attack":
+            # the latest word wins over a pact with that power
+            self.mem.agreements = [a for a in self.mem.agreements
+                                   if not (a.kind in ("peace", "alliance", "dmz") and a.country == p.against)]
+            self.mem.target = p.against
+        self.mem.add_agreement(Agreement(kind="directive", country=sender, made_turn=s.turn,
+                                         expires_turn=s.turn + (4 if action == "take" else 1000),
+                                         territories=sorted(p.territories), against=p.against, action=action,
+                                         exclusive=p.exclusive and action == "attack", source=p.text))
+        what = directive_text(s, action, p.against, p.territories, p.exclusive)
+        return Decision(p, True, f"we will {what}" + (" over the next two years" if action == "take"
+                                                       else " until they say otherwise"))
+
+    def _promise_order(self, sender: int, unit: int, action: str, to: int | None, helped: int | None,
+                       avoid: list[int] | None = None, source: str = "") -> None:
+        """Record that we will give this order. The latest request for a unit wins."""
+        self.mem.agreements = [a for a in self.mem.agreements
+                               if not (a.kind == "order" and a.frm == unit and a.phase == self.phase_key)]
+        self.mem.add_agreement(Agreement(kind="order", country=sender, made_turn=self.s.turn,
+                                         expires_turn=self.s.turn, frm=unit, to=to, phase=self.phase_key,
+                                         action=action, helped=helped, territories=sorted(avoid or []),
+                                         source=source))
+
+    def _decide_order(self, p: Proposal, sender: int) -> Decision:
+        """They told us what one of our units should do: promise it if the rules allow."""
+        s, m = self.s, self.s.map
+        action = p.action or ("move" if p.to else "hold")
         if s.phase != "Diplomacy":
             return Decision(p, False, "units can only be ordered to move in a movement phase")
-        unit = None
-        if p.frm is not None:
-            unit = s.unit_at(p.frm)
+        if action not in ORDER_ACTIONS:
+            return Decision(p, False, "it isn't clear what they want our unit to do")
+        if action in ("support", "convoy") and p.frm is None:
+            return Decision(p, False, f"it isn't clear which unit they want us to {action}")
+        if action == "move" and p.to is None:
+            return Decision(p, False, "it isn't clear where they want our unit to go")
+        if p.unit is not None:
+            unit = s.unit_at(p.unit)
             if not unit or unit.country != s.me:
-                return Decision(p, False, f"we have no unit in {m.name(p.frm)}")
-        if p.to is None:
-            if unit is None:
-                return Decision(p, False, "it isn't clear which unit they mean")
-            order = Order("Hold", terr=unit.terr, unit_type=unit.type, country=unit.country)
+                return Decision(p, False, f"we have no unit in {m.name(p.unit)}")
+            candidates = [unit]
+        elif action in ("hold", "leave"):
+            return Decision(p, False, "it isn't clear which unit they mean")
         else:
-            order = None
-            for u in [unit] if unit else s.my_units:
-                moves = [o for o in unit_options(s, u) if o.type == "Move" and m.parent(o.to) == p.to]
-                moves.sort(key=lambda o: o.via_convoy)          # direct moves before convoys
-                if moves:
-                    unit, order = u, moves[0]
+            # any of our units that isn't already promised to do something else this phase
+            busy = {a.frm for a in self.mem.active(s.turn, self.phase_key, kind="order")}
+            candidates = [u for u in s.my_units if m.parent(u.terr) not in busy | {p.frm}]
+        chosen = order = None
+        for u in candidates:
+            opts = unit_options(s, u)
+            if action == "leave":
+                if any(o.type == "Move" and m.parent(o.to) not in p.territories for o in opts):
+                    chosen = u
                     break
-            if order is None:
-                who = s.unit_label(unit) if unit else "none of our units"
-                return Decision(p, False, f"{who} can't reach {m.name(p.to)} this turn")
-        frm = m.parent(unit.terr)
-        # the latest request for a unit wins
-        self.mem.agreements = [a for a in self.mem.agreements
-                               if not (a.kind == "order" and a.frm == frm and a.phase == self.phase_key)]
-        self.mem.add_agreement(Agreement(kind="order", country=sender, made_turn=s.turn, expires_turn=s.turn,
-                                         frm=frm, to=p.to, phase=self.phase_key))
-        return Decision(Proposal("move_request", frm=frm, to=p.to), True,
-                        f"we will order {order.describe(s)} this turn")
+            else:
+                order = order_for(s, opts, action, p.to, p.frm)
+                if order:
+                    chosen = u
+                    break
+        if chosen is None:
+            if p.unit is None:
+                what = f"{m.name(p.frm)} -> {m.name(p.to)}" if p.to else f"{m.name(p.frm)} to hold"
+                return Decision(p, False, f"none of our units can {action} {what}")
+            label = s.unit_label(candidates[0])
+            why = {"leave": f"{label} has nowhere to move to",
+                   "move": f"{label} can't reach {m.name(p.to) if p.to else 'there'} this turn",
+                   "support": f"{label} can't give that support",
+                   "convoy": f"{label} can't convoy that army"}.get(action, f"{label} can't do that")
+            return Decision(p, False, why)
+        unit_terr = m.parent(chosen.terr)
+        self._promise_order(sender, unit_terr, action, p.to, p.frm, p.territories if action == "leave" else None,
+                            p.text)
+        described = [order.describe(s) if order else f"{s.unit_label(chosen)} moves out"]
+        # supporting or convoying one of our own units into somewhere means that unit moves there too
+        helped = s.unit_at(p.frm) if p.frm is not None else None
+        if action in ("support", "convoy") and helped and helped.country == s.me:
+            h = m.parent(helped.terr)
+            h_action = "hold" if p.to is None else "move"
+            already = any(a.frm == h and (a.action or ("move" if a.to else "hold")) == h_action and a.to == p.to
+                          for a in self.mem.active(s.turn, self.phase_key, kind="order"))
+            if not already:     # including when it was promised to do something else: the latest request wins
+                h_order = order_for(s, unit_options(s, helped), h_action, p.to, prefer_convoy=action == "convoy")
+                if h_order:
+                    self._promise_order(sender, h, h_action, p.to, None, source=p.text)
+                    described.insert(0, h_order.describe(s))
+        return Decision(Proposal("order", unit=unit_terr, action=action, frm=p.frm, to=p.to, text=p.text,
+                                 territories=p.territories if action == "leave" else []), True,
+                        "we will order " + "; ".join(described) + " this turn", orders=described)
 
     # ------------------------------------------------------------------ supports
     def _decide_support(self, sender: int, p: Proposal, wanted: set[int] | None = None,
@@ -589,15 +951,17 @@ class Negotiator:
                 "support_offer": (f"their offer to support our {m.name(p.frm)} into {m.name(p.to)}"
                                   if p.frm and p.to else "their support offer"),
                 "draw": "a draw",
-                "move_request": (("holding our unit in " + m.name(p.frm) if p.to is None else
-                                  f"moving our unit in {m.name(p.frm)} to {m.name(p.to)}") if p.frm else
-                                 f"moving a unit to {m.name(p.to)}" if p.to else "their request about our units"),
+                "order": "their request to " + order_text(self.s, p.action, p.unit, p.to, p.frm),
+                "directive": "their request to " + directive_text(self.s, p.action, p.against, p.territories,
+                                                                  p.exclusive),
                 "threat": "their threat",
                 "question": "their question",
             }.get(p.type, "their message")
             obedient = self.persona.obedient
             if p.type in ("other", "question"):
-                lines.append(f"- Respond to {what} helpfully and agreeably." if obedient else
+                lines.append(f"- Respond to {what} helpfully, but promise nothing that isn't listed here. If they "
+                             f"seem to want something specific from your units, ask them to spell it out as orders "
+                             f"(for example \"A Rumania - Budapest\")." if obedient else
                              f"- Respond to {what} sensibly and briefly, without agreeing to any new deal.")
             elif p.type == "threat" and obedient:
                 lines.append("- They threatened you. Be conciliatory: reassure them you want no trouble and will "
@@ -607,25 +971,53 @@ class Negotiator:
                              "and do not threaten them back.")
             elif d.redundant:
                 lines.append(f"- You already have {what}; you may mention that.")
+            elif d.accepted and d.orders:
+                lines.append(f"- You AGREE to {what}: you will order " + "; ".join(d.orders) + ".")
             elif d.accepted:
                 lines.append(f"- You AGREE to {what}. ({d.reason})")
             elif obedient:
                 lines.append(f"- You would like to agree to {what} but CAN'T: {d.reason}. Apologise and explain.")
             else:
                 lines.append(f"- You REFUSE {what}, politely. (Your private reason: {d.reason})")
+        preview = self._plan_preview(decisions)
+        if preview:
+            lines.append("- The orders this means for this turn are added below your message, so don't list "
+                         "them; just say they can change them by giving you exact orders.")
         instruction = (f"{m.country_name(sender)} just wrote: \"{m.expand_abbreviations(text)}\"\n"
                        f"What you have decided:\n" + "\n".join(lines) + "\n"
                        "Now write your reply as a natural, friendly message in your own voice: confirm what you "
-                       "agree to, and gently explain what you won't do. Don't agree to anything else, and don't copy "
-                       "these notes or start sentences with 'Yes to' or 'No to'.")
-        return self._write(instruction, sender, self._template_reply(sender, decisions, settled))
+                       "agree to, and gently explain what you won't do. These decisions are final and complete: "
+                       "never say you will do anything that isn't listed above, even if the conversation suggests "
+                       "it, and never name an order other than those listed. "
+                       + ("" if self.persona.takes_initiative else
+                          "Don't suggest or propose anything yourself (no pacts, zones or deals of your own): only answer. ")
+                       + "Don't copy these notes or start sentences with 'Yes to' or 'No to'.")
+        reply = self._write(instruction, sender, self._template_reply(sender, decisions, settled))
+        promised = [o for d in decisions if d.accepted and not d.redundant for o in d.orders]
+        if promised and self.llm:
+            # the orders themselves, exactly as they will be entered, so the wording can't misstate them
+            reply += "\n\nOrders: " + "; ".join(promised) + "."
+        if preview:
+            reply += "\n\nPlan this turn: " + "; ".join(preview) + "."
+        return reply
+
+    def _plan_preview(self, decisions: list[Decision]) -> list[str]:
+        """After agreeing to a standing goal in a movement phase, the orders it leads to, so the player sees what
+        "attack Italy" means on this board."""
+        if self.s.phase != "Diplomacy" or not any(d.accepted and d.proposal.type == "directive" for d in decisions):
+            return []
+        plan = self.plan_with(self.mem.relations(self.s.turn, self.phase_key))
+        return [o.describe(self.s) for o in plan.orders]
 
     def _template_reply(self, sender: int, decisions: list[Decision], settled: list[str] | None = None) -> str:
         parts = [f"Excellent, we have a deal: {x}." for x in settled or []]
         for d in decisions:
             if d.proposal.type in ("other", "question"):
                 continue
-            parts.append(("Agreed: " if d.accepted else "I can't agree to that: ") + d.reason + ".")
+            if d.accepted and d.orders:
+                parts.append("Agreed: " + "; ".join(d.orders) + ".")
+            else:
+                parts.append(("Agreed: " if d.accepted else "I can't agree to that: ") + d.reason + ".")
         if not parts:
             parts.append("Thanks for the message. Let's keep talking as the season unfolds.")
         return " ".join(parts)

@@ -9,7 +9,7 @@ from conftest import COUNTRIES, make_state
 from diplobot.dipnet import DipNetMap, game_json as to_game_json, match, parse, phase_name, to_dipnet, unit_of
 from diplobot.orders import retreat_options, unit_options
 from diplobot.policy import PolicyError, PolicyPlanner, PolicySettings, make_planner
-from diplobot.strategy import Planner, Relations
+from diplobot.strategy import Planner, PromisedOrder, Relations
 
 
 class FakeClient:
@@ -137,7 +137,8 @@ def allowed_for(payload, loc):
 def test_promises_are_the_only_orders_allowed(gmap, game_json):
     """The obedient persona's agreements arrive as promised orders: the network may only play those."""
     s = make_state(gmap, game_json, "France")
-    rel = Relations(promised_orders=[(COUNTRIES["England"], gmap.find("Paris"), gmap.find("Picardy"))],
+    rel = Relations(promised_orders=[PromisedOrder(COUNTRIES["England"], gmap.find("Paris"), "move",
+                                                   gmap.find("Picardy"))],
                     promised_supports=[(COUNTRIES["Germany"], gmap.find("Munich"), gmap.find("Burgundy"))])
     client = FakeClient([{"orders": ["F BRE - MAO", "A PAR - PIC", "A MAR S A MUN - BUR"], "logprob": -0.5}])
     plan = PolicyPlanner(s, rel, client).plan()
@@ -263,3 +264,61 @@ def test_planner_configuration(tmp_path, monkeypatch):
     p.write_text('planner = "clever"\n')
     with pytest.raises(ValueError):
         Config.load(p)
+
+
+# ---------------------------------------------------------------------- orders and goals from players (obedient)
+def test_a_leave_order_allows_only_moves_out_avoiding_what_was_named(gmap, game_json):
+    s = make_state(gmap, game_json, "Austria", turn=1, turn_text="Autumn, 1901", units=[
+        ("Austria", "Army", "Serbia"), ("Austria", "Army", "Vienna"), ("Austria", "Fleet", "Trieste")])
+    balkans = (gmap.find("Bulgaria"), gmap.find("Greece"), gmap.find("Albania"), gmap.find("Rumania"))
+    rel = Relations(promised_orders=[PromisedOrder(COUNTRIES["Turkey"], gmap.find("Serbia"), "leave",
+                                                   avoid=balkans)])
+    client = FakeClient([{"orders": ["A SER - BUD", "A VIE H", "F TRI H"], "logprob": -0.5}])
+    plan = PolicyPlanner(s, rel, client).plan()
+    assert sorted(allowed_for(client.payloads[0], "SER")) == ["A SER - BUD", "A SER - TRI"]
+    assert not plan.broken
+
+
+def test_defend_keeps_the_defender_in_place(gmap, game_json):
+    s = make_state(gmap, game_json, "Germany")
+    rel = Relations(defend={gmap.find("Munich")})
+    client = FakeClient([{"orders": ["A MUN H", "A BER - KIE", "F KIE - DEN"], "logprob": -0.5}])
+    PolicyPlanner(s, rel, client).plan()
+    mun = allowed_for(client.payloads[0], "MUN")
+    assert "A MUN H" in mun and not any(" - " in a and " S " not in a for a in mun)
+    assert client.payloads[0]["samples"] == PolicySettings().goal_samples and client.payloads[0]["top_p"] == 1.0
+
+
+def test_attack_only_spares_everyone_else(gmap, game_json):
+    s = make_state(gmap, game_json, "Austria")
+    rel = Relations(attack={COUNTRIES["Italy"]}, exclusive=True)
+    client = FakeClient([{"orders": ["A VIE - TYR", "A BUD - SER", "F TRI - VEN"], "logprob": -0.5}])
+    PolicyPlanner(s, rel, client).plan()
+    allowed = client.payloads[0]["allowed"]
+    assert "F TRI - VEN" in allowed                     # Italy: fair game
+    assert "A BUD - RUM" in allowed                     # neutral: not anyone's centre
+    rel = Relations(attack={COUNTRIES["Italy"]}, exclusive=True)
+    s2 = make_state(gmap, game_json, "Austria", turn=1, turn_text="Autumn, 1901", units=[
+        ("Austria", "Army", "Galicia"), ("Russia", "Army", "Warsaw"), ("Italy", "Army", "Tyrolia")])
+    client = FakeClient([{"orders": ["A GAL H"], "logprob": -0.5}])
+    PolicyPlanner(s2, rel, client).plan()
+    assert "A GAL - WAR" not in client.payloads[0]["allowed"]   # Russia is spared, though not trusted
+
+
+def test_attack_and_take_goals_choose_among_samples(gmap, game_json):
+    s = make_state(gmap, game_json, "Austria")
+    samples = [{"orders": ["A VIE - GAL", "A BUD - SER", "F TRI - ALB"], "logprob": -0.5},
+               {"orders": ["A VIE - TYR", "A BUD - SER", "F TRI - VEN"], "logprob": -1.8}]
+    plan = PolicyPlanner(s, Relations(attack={COUNTRIES["Italy"]}), FakeClient(samples)).plan()
+    assert by_unit(plan, s)["Trieste"] == "F Trieste -> Venice"
+    plan = PolicyPlanner(s, Relations(), FakeClient(samples)).plan()
+    assert by_unit(plan, s)["Trieste"] == "F Trieste -> Albania"
+    plan = PolicyPlanner(s, Relations(take={gmap.find("Tyrolia")}), FakeClient(samples)).plan()
+    assert by_unit(plan, s)["Vienna"] == "A Vienna -> Tyrolia"
+
+
+def test_the_seed_goes_to_the_service(gmap, game_json):
+    s = make_state(gmap, game_json, "France")
+    client = FakeClient([{"orders": ["F BRE - MAO", "A PAR - BUR", "A MAR S A PAR - BUR"], "logprob": -0.5}])
+    make_planner("policy", s, Relations(), 12345, client).plan()
+    assert client.payloads[0]["seed"] == 12345

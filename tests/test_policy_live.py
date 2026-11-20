@@ -9,7 +9,7 @@ import pytest
 from conftest import COUNTRIES, make_state
 from diplobot.orders import build_options, build_sites, destroy_options, retreat_options, unit_options
 from diplobot.policy import PolicyClient, PolicyPlanner
-from diplobot.strategy import Relations
+from diplobot.strategy import PromisedOrder, Relations
 
 URL = os.environ.get("DIPLOBOT_POLICY_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="DIPLOBOT_POLICY_URL not set")
@@ -42,7 +42,8 @@ def test_opening_orders_are_legal(gmap, game_json, client, country):
 
 def test_forced_orders_and_dmz_hold_over_many_samples(gmap, game_json, client):
     s = make_state(gmap, game_json, "France")
-    rel = Relations(promised_orders=[(COUNTRIES["England"], gmap.find("Paris"), gmap.find("Picardy"))],
+    rel = Relations(promised_orders=[PromisedOrder(COUNTRIES["England"], gmap.find("Paris"), "move",
+                                                   gmap.find("Picardy"))],
                     dmz={gmap.find("Burgundy")}, peace={COUNTRIES["Italy"]})
     for _ in range(10):
         plan = plan_for(s, client, rel)

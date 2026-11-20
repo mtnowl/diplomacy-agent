@@ -103,36 +103,45 @@ class DiploBot:
             mem.phase_started_at = now
             mem.sent_this_phase = {}
             mem.last_submission = ""
-            mem.agreements = [a for a in mem.agreements if a.expires_turn >= s.turn]
+            mem.agreements = [a for a in mem.agreements if a.expires_turn >= s.turn and not _taken(s, a)]
             self.log.info("%s new phase", tag)
 
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
+        plan_seed = hash((game_id, s.me, phase_key))
         nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
-                          rng=random.Random(hash((game_id, s.me, phase_key))))
+                          rng=random.Random(plan_seed), plan_seed=plan_seed,
+                          plan_with=lambda r: self._plan(s, r, plan_seed))
+        if not nego.persona.holds_grudges and mem.enemies:
+            mem.enemies = []        # e.g. memory from before the persona changed: no grudges, old or new
 
         self._review_last_turn(lg, mem, nego, tag, press_ok)
 
         rel = mem.relations(s.turn, phase_key)
-        if mem.target is None or mem.target not in s.active_countries() or mem.target in rel.allies \
+        if rel.attack:
+            mem.target = rel.target         # a player told us whom to attack
+        elif mem.target is None or mem.target not in s.active_countries() or mem.target in rel.allies \
                 or (mem.target in rel.peace and s.turn % 2 == 0):
             # re-pick each spring if the target is someone we've since made peace with
             mem.target = choose_target(s, rel)
         rel.target = mem.target
-        plan = self._plan(s, rel, game_id, phase_key)
+        plan = self._plan(s, rel, plan_seed)
 
         # Talk: answer what came in, then open conversations of our own
         if press_ok:
             changed = self._handle_messages(lg, mem, nego, plan, tag)
-            if s.phase == "Diplomacy" and mem.openers_sent_phase != phase_key:
+            if s.phase == "Diplomacy" and mem.openers_sent_phase != phase_key and nego.persona.takes_initiative:
                 if changed:
                     rel = mem.relations(s.turn, phase_key)
                 changed |= self._send_openers(mem, nego, rel, plan, tag)
                 mem.openers_sent_phase = phase_key
             if changed:
                 rel = mem.relations(s.turn, phase_key)
-                plan = self._plan(s, rel, game_id, phase_key)
+                plan = self._plan(s, rel, plan_seed)
             if mem.draw_voted and s.phase == "Diplomacy":
                 self._vote_draw(s, mem, tag)
+
+        for problem in plan.broken:
+            self.log.warning("%s promise not kept: %s", tag, problem)
 
         # Orders
         ready = self._ready(lg, mem, press_ok, now)
@@ -144,9 +153,8 @@ class DiploBot:
         mem.save(path)
 
     # ------------------------------------------------------------------ pieces
-    def _plan(self, s, rel, game_id: int, phase_key: str):
-        return make_planner(self.planner, s, rel, hash((game_id, s.me, phase_key)), self.policy,
-                            self.policy_settings).plan()
+    def _plan(self, s, rel, seed: int):
+        return make_planner(self.planner, s, rel, seed, self.policy, self.policy_settings).plan()
 
     def _review_last_turn(self, lg: LoadedGame, mem: GameMemory, nego: Negotiator, tag: str, press_ok: bool):
         """Once per adjudicated movement phase: did anyone break an agreement with us, or keep a promise?"""
@@ -155,6 +163,8 @@ class DiploBot:
         if not last or last["turn"] <= mem.history_checked_turn:
             return
         mem.history_checked_turn = last["turn"]
+        if not nego.persona.holds_grudges:
+            return                  # broken promises and attacks change nothing: no blame, no lost trust
         key = f"{last['turn']}-Diplomacy"
         for a in [a for a in mem.agreements if a.kind == "their_support" and a.phase == key]:
             kept = any(o.get("countryID") == a.country and o.get("type") == "Support move"
@@ -198,10 +208,12 @@ class DiploBot:
             settled = nego.settle_pending(sender, interp)
             decisions = nego.decide(sender, interp, plan)
             if settled or any(d.accepted and d.proposal.type in ("peace", "alliance", "dmz", "support_request",
-                                                                  "support_offer") for d in decisions):
+                                                                  "support_offer", "order", "directive")
+                                                    for d in decisions):
                 changed = True
-            summary = "; ".join(f"{d.proposal.type}={'yes' if d.accepted else 'no'}" for d in decisions
-                                if d.proposal.type not in ("other", "question"))
+            summary = "; ".join(f"{d.proposal.type}={'yes' if d.accepted else 'no'}"
+                                + (f" ({', '.join(d.orders)})" if d.orders else f" ({d.reason})" if not d.accepted else "")
+                                for d in decisions if d.proposal.type not in ("other", "question"))
             self.log.info("%s    understood: %s%s%s", tag, interp.summary,
                           f" | decided: {summary}" if summary else "",
                           f" | agreed to our proposal: {', '.join(settled)}" if settled else "")
@@ -315,6 +327,18 @@ class DiploBot:
         if ("Ready" in status) != ready:
             return False
         return all(o.type == "Wait" or any(_same(o, r) for r in server) for o in orders)
+
+
+def _taken(s, a) -> bool:
+    """A "take" directive that's done: every place in it is a centre we own, or elsewhere our unit stands."""
+    if a.kind != "directive" or a.action != "take" or not a.territories:
+        return False
+    def held(t: int) -> bool:
+        if s.map.terr[t].supply:
+            return s.sc_owner.get(t) == s.me
+        u = s.unit_at(t)
+        return bool(u and u.country == s.me)
+    return all(held(t) for t in a.territories)
 
 
 def _is_bot(s, country: int) -> bool:
