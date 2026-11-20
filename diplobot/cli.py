@@ -23,6 +23,9 @@ def write_config(path: Path, cfg: Config, tester: dict | None = None) -> None:
         f"negotiation_seconds = {cfg.negotiation_seconds:g}",
         f"max_replies_per_phase = {cfg.max_replies_per_phase}",
         f"max_openers_per_phase = {cfg.max_openers_per_phase}",
+        "# how bots choose orders: \"policy\" (the policy network, see [policy]) or \"heuristic\"; a [[bots]] entry",
+        "# can set its own. DIPLOBOT_PLANNER overrides it.",
+        f"planner = {_toml_str(cfg.planner)}",
         "",
         "[llm]",
         "# Any OpenAI-compatible chat completions server. Ollama: http://localhost:11434/v1",
@@ -32,10 +35,19 @@ def write_config(path: Path, cfg: Config, tester: dict | None = None) -> None:
         f"api_key = {_toml_str(cfg.llm.api_key)}",
         f"temperature = {cfg.llm.temperature:g}",
         f"timeout = {cfg.llm.timeout:g}",
+        "",
+        "[policy]",
+        "# The policy network service (compose.yml's `policy`), for bots whose planner is \"policy\".",
+        "# DIPLOBOT_POLICY_URL overrides it (compose sets http://policy:8765 for the bots).",
+        f"url = {_toml_str(cfg.policy.url)}",
+        f"samples = {cfg.policy.samples}",
+        f"temperature = {cfg.policy.temperature:g}",
+        f"timeout = {cfg.policy.timeout:g}",
     ]
     for b in cfg.bots:
         lines += ["", "[[bots]]", f"name = {_toml_str(b.name)}", f"api_key = {_toml_str(b.api_key)}",
-                  f"persona = {_toml_str(b.persona)}"] + ([f"voice = {_toml_str(b.voice)}"] if b.voice else [])
+                  f"persona = {_toml_str(b.persona)}"] + ([f"voice = {_toml_str(b.voice)}"] if b.voice else []) \
+            + ([f"planner = {_toml_str(b.planner)}"] if b.planner else [])
     if tester:
         lines += ["", "# A non-bot account for talking to the bots from the command line (`diplobot say`)",
                   "[tester]", f"name = {_toml_str(tester['username'])}", f"api_key = {_toml_str(tester['apiKey'])}"]

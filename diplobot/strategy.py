@@ -250,15 +250,14 @@ class Planner:
                 committed.add(v)
                 need -= 1
 
-    def plan_movement(self) -> Plan:
+    def promises(self, units: list[Unit], options: dict[Unit, list[Order]]
+                 ) -> tuple[dict[Unit, Order], set[int], list[str], set[Unit]]:
+        """The orders we promised: moves and holds first, then supports. Returns (orders by unit, parent ids those
+        orders claim, notes, the units given promised moves or holds)."""
         s, m = self.s, self.m
-        units = s.my_units
-        options = {u: unit_options(s, u) for u in units}
         assigned: dict[Unit, Order] = {}
         notes: list[str] = []
         claimed: set[int] = set()
-
-        # 1. Moves, holds and supports we promised come first
         for country, frm, to in self.rel.promised_orders:
             u = next((u for u in units if m.parent(u.terr) == frm and u not in assigned), None)
             if u is None:
@@ -284,6 +283,15 @@ class Planner:
                     assigned[u] = match
                     notes.append(f"keeping promise to {m.country_name(country)}: {match.describe(s)}")
                     break
+        return assigned, claimed, notes, fixed
+
+    def plan_movement(self) -> Plan:
+        s, m = self.s, self.m
+        units = s.my_units
+        options = {u: unit_options(s, u) for u in units}
+
+        # 1. Moves, holds and supports we promised come first
+        assigned, claimed, notes, fixed = self.promises(units, options)
 
         # 2. Greedy holds and moves
         scored = []
