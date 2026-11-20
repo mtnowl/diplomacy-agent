@@ -82,9 +82,23 @@ class Relations:
     # (country that offered, from parent id of our unit, to parent id): they said they'd support this move of ours
     promised_orders: list["PromisedOrder"] = field(default_factory=list)   # orders for our units they asked for
     target: int | None = None                             # the power we're currently pressing against
+    # goals a player set us ("directives"): powers to attack, powers to leave alone, places to take or defend
+    attack: set[int] = field(default_factory=set)
+    spared: set[int] = field(default_factory=set)
+    exclusive: bool = False                               # attack only the powers in `attack`, nobody else
+    take: set[int] = field(default_factory=set)
+    defend: set[int] = field(default_factory=set)
 
     def friendly(self, country: int) -> bool:
+        """Partners: we neither attack them nor fear them."""
         return country in self.peace or country in self.allies
+
+    def spare(self, country: int) -> bool:
+        """Powers we won't attack. Sparing someone ("attack only Italy") isn't trusting them: their units still
+        count as threats."""
+        if country in self.attack:
+            return False
+        return self.friendly(country) or country in self.spared or self.exclusive
 
 
 @dataclass
@@ -113,11 +127,13 @@ class Planner:
             return 0.0
         if owner is None:
             return 10.0
-        if self.rel.friendly(owner):
+        if self.rel.spare(owner):
             return 0.5
         v = 7.0
         if owner in self.rel.enemies or owner == self.rel.target:
             v += 3.0
+        if owner in self.rel.attack:
+            v += 4.0
         return v
 
     def proximity(self, unit_type: str, terr: int) -> float:
@@ -126,10 +142,17 @@ class Planner:
         for p, d in self.m.distances(unit_type, terr).items():
             if d > 4:
                 continue
-            v = self.sc_value(p)
+            v = self.sc_value(p) + (8.0 if p in self.rel.take and not self._ours_already(p) else 0.0)
             if v and p not in self.rel.dmz:
                 total += v * (0.45 ** d)
         return total
+
+    def _ours_already(self, p: int) -> bool:
+        """A place we were asked to take that we hold: a centre we own, or anywhere else our unit stands."""
+        if self.m.terr[p].supply:
+            return self.s.sc_owner.get(p) == self.s.me
+        u = self.s.unit_at(p)
+        return bool(u and u.country == self.s.me)
 
     def threats(self, p: int) -> list[Unit]:
         """Foreign, non-friendly units that could move into p next turn."""
@@ -159,6 +182,10 @@ class Planner:
                 score += 2.5 * self.sc_value(here) + 4.0   # sit on it so it becomes ours
             if here in self.rel.dmz:
                 score -= 30.0         # we agreed to keep this space empty: move out
+            if here in self.rel.defend:
+                score += 10.0         # asked to hold on to it
+            if here in self.rel.take and not self._ours_already(here):
+                score += 6.0          # we got in; sit on it until it's ours
             return score + (self._jitter() if jitter else 0.0)
 
         if order.type != "Move":
@@ -172,19 +199,27 @@ class Planner:
         occupant = s.unit_at(p)
         offered = any(frm == here and to == p for _, frm, to in self.rel.offered_supports)
         if occupant and occupant.country != s.me:
-            if self.rel.friendly(occupant.country):
+            if self.rel.spare(occupant.country):
                 score -= 60.0
-            elif not offered:
+            elif not offered and occupant.country not in self.rel.attack:
                 score *= 0.6          # an attack needs support to work; the support pass adds it
         if offered:
             score += 5.0              # someone promised to support exactly this move
+        if occupant and occupant.country in self.rel.attack:
+            score += 3.0              # asked to attack them
+        if p in self.rel.take and not self._ours_already(p):
+            score += 12.0
+        if p in self.rel.defend and occupant is None:
+            score += 6.0
+        if here in self.rel.defend:
+            score -= 10.0
         if p in self.rel.dmz:
             score -= 45.0
         owner = s.sc_owner.get(p)
-        if owner and owner != s.me and self.rel.friendly(owner):
+        if owner and owner != s.me and self.rel.spare(owner):
             score -= 40.0
         home_of = m.terr[p].home_country
-        if home_of and home_of != s.me and self.rel.friendly(home_of):
+        if home_of and home_of != s.me and self.rel.spare(home_of):
             score -= 15.0
         # Leaving a centre that someone could walk into
         if here_is_sc and here_owner == s.me and self.threats(here):
@@ -246,6 +281,8 @@ class Planner:
                 continue
             occupant = s.unit_at(p)
             gain = self._score(u, o, jitter=False) + (3.0 if occupant and occupant.country != s.me else 0.0)
+            if (occupant and occupant.country in self.rel.attack) or p in self.rel.take:
+                gain += 4.0             # what we were asked to do: worth more supports
             attacks.append((gain, defence, u, o))
         attacks.sort(key=lambda x: -x[0])
         for gain, defence, mover, mv in attacks:
@@ -283,7 +320,8 @@ class Planner:
         # threatened centres we hold: support the holder if someone could take it
         for u, o in list(assigned.items()):
             here = m.parent(u.terr)
-            if o.type == "Move" or not (m.terr[here].supply and s.sc_owner.get(here) == s.me):
+            if o.type == "Move" or not ((m.terr[here].supply and s.sc_owner.get(here) == s.me)
+                                        or here in self.rel.defend):
                 continue
             threat = self._hostile_strength(here, exclude=None)
             if threat < 1.0:

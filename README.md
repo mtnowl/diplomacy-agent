@@ -44,6 +44,11 @@ remembers who betrayed it.
   without the model; the model, which sees the board and the recent conversation, reads the rest (*"all of them"*,
   *"I said move out, not hold"*). An agreed order is given exactly as promised: nothing later in planning may change
   it, the reply ends with the orders as they will be entered, and a broken promise is logged as a warning.
+- **Goals from players.** Vaguer instructions (*"attack Italy only"*, *"go after Turkey"*, *"leave Austria alone"*,
+  *"take Belgium"*, *"defend Munich"*, *"never mind Italy"*) become standing goals that weigh the planner's choices
+  until called off (a "take" lapses once the place is ours, or after two years). "Only" spares every other power
+  without trusting it. Explicit orders still come first. The reply ends with the orders the goal leads to this turn,
+  so the player can correct them. Giving a bot goals doesn't stop it attacking that player; only being told to does.
 - **Memory.** Each bot keeps a small JSON file per game (`data_dir/<bot>/game-<id>.json`) with agreements, trust,
   conversations and bookkeeping, so it can be stopped and restarted at any time.
 
@@ -148,7 +153,7 @@ See `config.example.toml`. The main knobs:
 
   | Preset | Behaviour |
   | --- | --- |
-  | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, orders for its own units (move, hold, move out, support, convoy), draws. Refuses only what the rules make impossible, and says why. Never proposes anything itself (no openers, nothing new suggested in replies) and ignores betrayals: no accusations, no lost trust, no grudges. |
+  | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, orders for its own units (move, hold, move out, support, convoy), goals (attack, leave alone, take, defend), draws. Refuses only what the rules make impossible, and says why. Never proposes anything itself (no openers, nothing new suggested in replies) and ignores betrayals: no accusations, no lost trust, no grudges. |
 
 Bots only negotiate with human players: they never message other bots and ignore messages from them, so in an
 all-bot game there is no press at all.

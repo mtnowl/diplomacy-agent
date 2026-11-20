@@ -95,24 +95,27 @@ class DiploBot:
             mem.phase_started_at = now
             mem.sent_this_phase = {}
             mem.last_submission = ""
-            mem.agreements = [a for a in mem.agreements if a.expires_turn >= s.turn]
+            mem.agreements = [a for a in mem.agreements if a.expires_turn >= s.turn and not _taken(s, a)]
             self.log.info("%s new phase", tag)
 
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
+        plan_seed = hash((game_id, s.me, phase_key))
         nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
-                          rng=random.Random(hash((game_id, s.me, phase_key))))
+                          rng=random.Random(plan_seed), plan_seed=plan_seed)
         if not nego.persona.holds_grudges and mem.enemies:
             mem.enemies = []        # e.g. memory from before the persona changed: no grudges, old or new
 
         self._review_last_turn(lg, mem, nego, tag, press_ok)
 
         rel = mem.relations(s.turn, phase_key)
-        if mem.target is None or mem.target not in s.active_countries() or mem.target in rel.allies \
+        if rel.attack:
+            mem.target = rel.target         # a player told us whom to attack
+        elif mem.target is None or mem.target not in s.active_countries() or mem.target in rel.allies \
                 or (mem.target in rel.peace and s.turn % 2 == 0):
             # re-pick each spring if the target is someone we've since made peace with
             mem.target = choose_target(s, rel)
         rel.target = mem.target
-        plan = Planner(s, rel, seed=hash((game_id, s.me, phase_key))).plan()
+        plan = Planner(s, rel, seed=plan_seed).plan()
 
         # Talk: answer what came in, then open conversations of our own
         if press_ok:
@@ -124,7 +127,7 @@ class DiploBot:
                 mem.openers_sent_phase = phase_key
             if changed:
                 rel = mem.relations(s.turn, phase_key)
-                plan = Planner(s, rel, seed=hash((game_id, s.me, phase_key))).plan()
+                plan = Planner(s, rel, seed=plan_seed).plan()
             if mem.draw_voted and s.phase == "Diplomacy":
                 self._vote_draw(s, mem, tag)
 
@@ -193,7 +196,8 @@ class DiploBot:
             settled = nego.settle_pending(sender, interp)
             decisions = nego.decide(sender, interp, plan)
             if settled or any(d.accepted and d.proposal.type in ("peace", "alliance", "dmz", "support_request",
-                                                                  "support_offer", "order") for d in decisions):
+                                                                  "support_offer", "order", "directive")
+                                                    for d in decisions):
                 changed = True
             summary = "; ".join(f"{d.proposal.type}={'yes' if d.accepted else 'no'}"
                                 + (f" ({', '.join(d.orders)})" if d.orders else f" ({d.reason})" if not d.accepted else "")
@@ -311,6 +315,18 @@ class DiploBot:
         if ("Ready" in status) != ready:
             return False
         return all(o.type == "Wait" or any(_same(o, r) for r in server) for o in orders)
+
+
+def _taken(s, a) -> bool:
+    """A "take" directive that's done: every place in it is a centre we own, or elsewhere our unit stands."""
+    if a.kind != "directive" or a.action != "take" or not a.territories:
+        return False
+    def held(t: int) -> bool:
+        if s.map.terr[t].supply:
+            return s.sc_owner.get(t) == s.me
+        u = s.unit_at(t)
+        return bool(u and u.country == s.me)
+    return all(held(t) for t in a.territories)
 
 
 def _is_bot(s, country: int) -> bool:
