@@ -37,7 +37,9 @@ class LocalStack:
         """Run SQL in the database; returns rows of tab-separated columns."""
         client = ["mysql", f"-u{self.db_user}", self.db_name, "-N", "-B"]
         if self.db_host:
-            cmd = client + [f"-h{self.db_host}"]
+            # MariaDB 11 clients (Debian 13, which python:3.12-slim is built on) require TLS by default, and
+            # webDiplomacy's MariaDB 10.6 doesn't offer it; --skip-ssl is understood by old and new clients alike
+            cmd = client + [f"-h{self.db_host}", "--skip-ssl"]
         else:
             cmd = ["docker", "exec", "-i", "-e", "MYSQL_PWD", self.db_container] + client
         proc = subprocess.run(cmd, input=query, capture_output=True, text=True, timeout=60,
