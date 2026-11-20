@@ -39,6 +39,11 @@ remembers who betrayed it.
   somewhere we need, records the agreements, and the model writes the reply. Promised supports are then actually
   ordered, and agreed DMZs and peace are respected by the planner. If someone breaks an agreement, the bot notices
   from the turn history, tells them so, and treats them as an enemy.
+- **Orders from players.** Orders written out in a message (*"rum-bud, tri s rum-bud"*, *"move Paris to Picardy"*,
+  *"hold bla"*, *"move out of Denmark"*, *"get out of the Balkans"*, *"nth convoys lon-bel"*) are read exactly,
+  without the model; the model, which sees the board and the recent conversation, reads the rest (*"all of them"*,
+  *"I said move out, not hold"*). An agreed order is given exactly as promised: nothing later in planning may change
+  it, the reply ends with the orders as they will be entered, and a broken promise is logged as a warning.
 - **Memory.** Each bot keeps a small JSON file per game (`data_dir/<bot>/game-<id>.json`) with agreements, trust,
   conversations and bookkeeping, so it can be stopped and restarted at any time.
 
@@ -143,7 +148,7 @@ See `config.example.toml`. The main knobs:
 
   | Preset | Behaviour |
   | --- | --- |
-  | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, moving or holding its own units, draws. Forgives betrayals when asked for peace again. Refuses only what the rules make impossible, and says why. |
+  | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, orders for its own units (move, hold, move out, support, convoy), draws. Refuses only what the rules make impossible, and says why. Never proposes anything itself (no openers, nothing new suggested in replies) and ignores betrayals: no accusations, no lost trust, no grudges. |
 
 Bots only negotiate with human players: they never message other bots and ignore messages from them, so in an
 all-bot game there is no press at all.

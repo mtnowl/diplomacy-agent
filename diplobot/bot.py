@@ -101,6 +101,8 @@ class DiploBot:
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
         nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
                           rng=random.Random(hash((game_id, s.me, phase_key))))
+        if not nego.persona.holds_grudges and mem.enemies:
+            mem.enemies = []        # e.g. memory from before the persona changed: no grudges, old or new
 
         self._review_last_turn(lg, mem, nego, tag, press_ok)
 
@@ -115,7 +117,7 @@ class DiploBot:
         # Talk: answer what came in, then open conversations of our own
         if press_ok:
             changed = self._handle_messages(lg, mem, nego, plan, tag)
-            if s.phase == "Diplomacy" and mem.openers_sent_phase != phase_key:
+            if s.phase == "Diplomacy" and mem.openers_sent_phase != phase_key and nego.persona.takes_initiative:
                 if changed:
                     rel = mem.relations(s.turn, phase_key)
                 changed |= self._send_openers(mem, nego, rel, plan, tag)
@@ -125,6 +127,9 @@ class DiploBot:
                 plan = Planner(s, rel, seed=hash((game_id, s.me, phase_key))).plan()
             if mem.draw_voted and s.phase == "Diplomacy":
                 self._vote_draw(s, mem, tag)
+
+        for problem in plan.broken:
+            self.log.warning("%s promise not kept: %s", tag, problem)
 
         # Orders
         ready = self._ready(lg, mem, press_ok, now)
@@ -143,6 +148,8 @@ class DiploBot:
         if not last or last["turn"] <= mem.history_checked_turn:
             return
         mem.history_checked_turn = last["turn"]
+        if not nego.persona.holds_grudges:
+            return                  # broken promises and attacks change nothing: no blame, no lost trust
         key = f"{last['turn']}-Diplomacy"
         for a in [a for a in mem.agreements if a.kind == "their_support" and a.phase == key]:
             kept = any(o.get("countryID") == a.country and o.get("type") == "Support move"
@@ -186,10 +193,11 @@ class DiploBot:
             settled = nego.settle_pending(sender, interp)
             decisions = nego.decide(sender, interp, plan)
             if settled or any(d.accepted and d.proposal.type in ("peace", "alliance", "dmz", "support_request",
-                                                                  "support_offer") for d in decisions):
+                                                                  "support_offer", "order") for d in decisions):
                 changed = True
-            summary = "; ".join(f"{d.proposal.type}={'yes' if d.accepted else 'no'}" for d in decisions
-                                if d.proposal.type not in ("other", "question"))
+            summary = "; ".join(f"{d.proposal.type}={'yes' if d.accepted else 'no'}"
+                                + (f" ({', '.join(d.orders)})" if d.orders else f" ({d.reason})" if not d.accepted else "")
+                                for d in decisions if d.proposal.type not in ("other", "question"))
             self.log.info("%s    understood: %s%s%s", tag, interp.summary,
                           f" | decided: {summary}" if summary else "",
                           f" | agreed to our proposal: {', '.join(settled)}" if settled else "")

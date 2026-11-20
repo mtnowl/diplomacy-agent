@@ -6,21 +6,24 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .strategy import Relations
+from .strategy import PromisedOrder, Relations
 
 
 @dataclass
 class Agreement:
     kind: str                     # 'peace', 'alliance', 'dmz', 'support' (we support them), 'their_support',
-    #                               'order' (we move our unit frm -> to, or hold it if to is None, as they asked)
+    #                               'order' (an order for our unit in frm that they asked for: see action)
     country: int                  # the other party
     made_turn: int
     expires_turn: int             # last turn it applies to
-    territories: list[int] = field(default_factory=list)
+    territories: list[int] = field(default_factory=list)   # dmz: the zone; 'leave' orders: where not to go
     frm: int | None = None        # supports: the supported unit's territory; orders: our unit's territory
     to: int | None = None         # supports and orders: the target (None for a hold)
     phase: str | None = None      # supports apply to one phase only: its phase key, e.g. '4-Diplomacy'
     against: int | None = None    # alliances: the common enemy
+    action: str | None = None     # orders: 'move', 'hold', 'leave', 'support' or 'convoy' (None: move if to, else hold)
+    helped: int | None = None     # support/convoy orders: the territory of the unit supported or convoyed
+    source: str = ""              # orders: the message they asked in, word for word
 
     def active(self, turn: int, phase_key: str | None = None) -> bool:
         if turn > self.expires_turn or turn < self.made_turn:
@@ -159,7 +162,8 @@ class GameMemory:
             elif a.kind == "support":
                 rel.promised_supports.append((a.country, a.frm, a.to))
             elif a.kind == "order" and a.frm is not None:
-                rel.promised_orders.append((a.country, a.frm, a.to))
+                rel.promised_orders.append(PromisedOrder(a.country, a.frm, a.action or ("move" if a.to else "hold"),
+                                                         a.to, a.helped, tuple(a.territories), a.source))
             elif a.kind == "their_support" and a.frm is not None and a.to is not None:
                 rel.offered_supports.append((a.country, a.frm, a.to))
         return rel

@@ -16,6 +16,59 @@ from .orders import (Order, build_count, build_options, build_sites, destroy_opt
 from .state import GameState, Unit
 
 
+ORDER_ACTIONS = ("move", "hold", "leave", "support", "convoy")
+
+
+@dataclass(frozen=True)
+class PromisedOrder:
+    """An order for one of our units that someone asked for and we agreed to."""
+    country: int                 # who asked
+    unit: int                    # parent id of our unit
+    action: str                  # one of ORDER_ACTIONS; 'leave' is any move out of where the unit is
+    to: int | None = None        # move: destination; support/convoy: the target of the helped move (None: hold)
+    helped: int | None = None    # support/convoy: parent id of the unit supported or convoyed
+    avoid: tuple[int, ...] = ()  # leave: parent ids it mustn't move into ("out of the Balkans")
+    source: str = ""             # the message they asked in, word for word
+
+
+def order_for(state: GameState, options: list[Order], action: str, to: int | None = None,
+              helped: int | None = None, prefer_convoy: bool = False) -> Order | None:
+    """The legal order among a unit's options that does what was asked, or None. 'leave' isn't resolved here: any
+    move out will do, so the planner picks one."""
+    m = state.map
+    if action == "hold":
+        return next((o for o in options if o.type == "Hold"), None)
+    if action == "move":
+        moves = [o for o in options if o.type == "Move" and to is not None and m.parent(o.to) == to]
+        return min(moves, key=lambda o: o.via_convoy != prefer_convoy, default=None)
+    if action == "support":
+        if to is None:
+            return next((o for o in options if o.type == "Support hold" and o.to == helped), None)
+        return next((o for o in options if o.type == "Support move" and o.frm == helped and o.to == to), None)
+    if action == "convoy":
+        return next((o for o in options if o.type == "Convoy" and o.frm == helped and to is not None
+                     and m.parent(o.to) == to), None)
+    return None
+
+
+def keeps(state: GameState, order: Order, promise: PromisedOrder) -> bool:
+    """Whether an order does what we promised."""
+    m = state.map
+    if promise.action == "leave":
+        return order.type == "Move" and m.parent(order.to) not in promise.avoid
+    if promise.action == "move":
+        return order.type == "Move" and m.parent(order.to) == promise.to
+    if promise.action == "hold":
+        return order.type == "Hold"
+    if promise.action == "support":
+        if promise.to is None:
+            return order.type == "Support hold" and order.to == promise.helped
+        return order.type == "Support move" and order.frm == promise.helped and order.to == promise.to
+    if promise.action == "convoy":
+        return order.type == "Convoy" and order.frm == promise.helped and m.parent(order.to) == promise.to
+    return False
+
+
 @dataclass
 class Relations:
     """What diplomacy has established, from our side, for the phase being planned."""
@@ -27,8 +80,7 @@ class Relations:
     # (country we promised, from parent id, to parent id or None for a support hold)
     offered_supports: list[tuple[int, int, int]] = field(default_factory=list)
     # (country that offered, from parent id of our unit, to parent id): they said they'd support this move of ours
-    promised_orders: list[tuple[int, int, int | None]] = field(default_factory=list)
-    # (country we promised, parent id of our unit, parent id to move to or None to hold): orders they asked for
+    promised_orders: list["PromisedOrder"] = field(default_factory=list)   # orders for our units they asked for
     target: int | None = None                             # the power we're currently pressing against
 
     def friendly(self, country: int) -> bool:
@@ -40,6 +92,7 @@ class Plan:
     orders: list[Order]
     notes: list[str] = field(default_factory=list)       # human-readable reasons, for logs and the LLM
     wanted: set[int] = field(default_factory=set)        # parent ids we're moving into or would like to
+    broken: list[str] = field(default_factory=list)      # promised orders the plan doesn't keep (should be none)
 
 
 class Planner:
@@ -258,21 +311,35 @@ class Planner:
         notes: list[str] = []
         claimed: set[int] = set()
 
-        # 1. Moves, holds and supports we promised come first
-        for country, frm, to in self.rel.promised_orders:
-            u = next((u for u in units if m.parent(u.terr) == frm and u not in assigned), None)
+        # 1. Orders and supports we promised come first. A promised order is never changed by a later step.
+        convoyed = {(p.helped, p.to) for p in self.rel.promised_orders if p.action == "convoy"}
+        leaving = []
+        for po in self.rel.promised_orders:
+            u = next((u for u in units if m.parent(u.terr) == po.unit and u not in assigned), None)
             if u is None:
                 continue
-            if to is None:
-                match = Order("Hold", terr=u.terr, unit_type=u.type, country=u.country)
-            else:
-                match = min((o for o in options[u] if o.type == "Move" and m.parent(o.to) == to),
-                            key=lambda o: o.via_convoy, default=None)
+            if po.action == "leave":
+                leaving.append((po, u))     # after the others, so it can keep out of the spaces they take
+                continue
+            match = order_for(s, options[u], po.action, po.to, po.helped,
+                              prefer_convoy=(po.unit, po.to) in convoyed)
             if match:
                 assigned[u] = match
-                claimed.add(frm if to is None else to)
-                notes.append(f"doing as {m.country_name(country)} asked: {match.describe(s)}")
-        fixed = set(assigned)
+                claimed.add(m.parent(match.to) if match.type == "Move" else po.unit)
+                notes.append(f"doing as {m.country_name(po.country)} asked: {match.describe(s)}")
+        for po, u in leaving:
+            moves = [o for o in options[u] if o.type == "Move" and m.parent(o.to) not in claimed
+                     and m.parent(o.to) not in po.avoid]
+            # not into a space one of our own units stays in, and by land or sea before by convoy
+            free = [o for o in moves if not (s.unit_at(o.to) and s.unit_at(o.to).country == s.me
+                                             and (s.unit_at(o.to) not in assigned
+                                                  or assigned[s.unit_at(o.to)].type != "Move"))]
+            pool = [o for o in (free or moves) if not o.via_convoy] or free or moves
+            if pool:
+                best = max(pool, key=lambda o: self._score(u, o))
+                assigned[u] = best
+                claimed.add(m.parent(best.to))
+                notes.append(f"doing as {m.country_name(po.country)} asked: {best.describe(s)}")
         for country, frm, to in self.rel.promised_supports:
             for u in units:
                 if u in assigned:
@@ -284,6 +351,7 @@ class Planner:
                     assigned[u] = match
                     notes.append(f"keeping promise to {m.country_name(country)}: {match.describe(s)}")
                     break
+        fixed = set(assigned)
 
         # 2. Greedy holds and moves
         scored = []
@@ -325,16 +393,23 @@ class Planner:
                 for f in fleets:
                     c = next((x for x in options[f] if x.type == "Convoy" and x.frm == m.parent(u.terr)
                               and x.to == o.to and x.convoy_path == o.convoy_path), None)
-                    if c is None:
-                        break
+                    if c is None or (f in fixed and assigned[f] != c):
+                        break           # a fleet we promised something else to is not free to convoy
                     convoy_orders[f] = c
                 if len(convoy_orders) == len(fleets):
                     assigned.update(convoy_orders)
-                else:
+                elif u not in fixed:
                     assigned[u] = Order("Hold", terr=u.terr, unit_type=u.type, country=u.country)
 
+        broken = []
+        for po in self.rel.promised_orders:
+            u = next((u for u in units if m.parent(u.terr) == po.unit), None)
+            if u is None or not keeps(s, assigned[u], po):
+                broken.append(f"{m.country_name(po.country)} asked for {po.action} by our unit in {m.name(po.unit)}"
+                              + (f" (\"{po.source}\")" if po.source else "")
+                              + (f": we order {assigned[u].describe(s)}" if u else ": we have no unit there"))
         wanted = {m.parent(o.to) for o in assigned.values() if o.type == "Move"}
-        return Plan(orders=[assigned[u] for u in units], notes=notes, wanted=wanted)
+        return Plan(orders=[assigned[u] for u in units], notes=notes, wanted=wanted, broken=broken)
 
     # ------------------------------------------------------------------ retreats
     def plan_retreats(self) -> Plan:
