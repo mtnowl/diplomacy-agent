@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .llm import LLM, LLMError
@@ -403,13 +404,16 @@ def regex_interpret(state: GameState, text: str) -> list[Proposal]:
 
 class Negotiator:
     def __init__(self, llm: LLM | None, state: GameState, memory: GameMemory, persona: Persona | str | None = None,
-                 rng: random.Random | None = None, plan_seed: int | None = None):
+                 rng: random.Random | None = None, plan_seed: int | None = None,
+                 plan_with: Callable[[Relations], Plan] | None = None):
         self.llm = llm
         self.s = state
         self.mem = memory
         self.persona = persona if isinstance(persona, Persona) else resolve(persona)
         self.rng = rng or random.Random()
         self.plan_seed = plan_seed      # the seed the bot plans with, so a plan we describe is the one it orders
+        # the bot's own planner (policy network or heuristic); the heuristic one when not given
+        self.plan_with = plan_with or (lambda rel: Planner(self.s, rel, seed=self.plan_seed).plan())
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -1002,7 +1006,7 @@ class Negotiator:
         "attack Italy" means on this board."""
         if self.s.phase != "Diplomacy" or not any(d.accepted and d.proposal.type == "directive" for d in decisions):
             return []
-        plan = Planner(self.s, self.mem.relations(self.s.turn, self.phase_key), seed=self.plan_seed).plan()
+        plan = self.plan_with(self.mem.relations(self.s.turn, self.phase_key))
         return [o.describe(self.s) for o in plan.orders]
 
     def _template_reply(self, sender: int, decisions: list[Decision], settled: list[str] | None = None) -> str:

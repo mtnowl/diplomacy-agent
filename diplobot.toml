@@ -1,0 +1,86 @@
+# diplobot's settings. Committed: no secrets in here. API keys live in keys.toml (not committed), which
+# `python -m diplobot local setup` writes for a local stack; for another server, put them there yourself:
+#
+#   [keys]
+#   dipgpt1 = "the account's API key"
+#
+# Personal changes go in diplobot.local.toml (not committed), which is read after this file; variations kept in
+# the repository are in configs/ (run with `-c diplobot.toml -c configs/NAME.toml`).
+
+# The webDiplomacy site (the docker dev stack serves on port 43000)
+server_url = "http://localhost:43000"
+# Where each bot keeps its memory of a game (agreements, trust, conversations)
+data_dir = ".diplobot"
+poll_seconds = 15
+# How long bots negotiate in a movement phase before marking their orders ready. Orders are saved
+# (but not ready) from the first poll, so a bot never misses a deadline while talking.
+negotiation_seconds = 120
+# ...but as soon as every human player has marked their orders ready, the bots ready up too. Between polls they
+# check for that this often.
+ready_check_seconds = 2
+# Messages a bot sends to any one player per phase. Bots only ever talk to human players, never to each other.
+max_replies_per_phase = 4
+# Conversations a bot starts per movement phase (two more in the first spring)
+max_openers_per_phase = 3
+# How bots choose orders: "policy" (the policy network, see [policy]) or "heuristic" (the built-in planner).
+# A [[bots]] entry can set its own planner.
+planner = "policy"
+
+[llm]
+# Any OpenAI-compatible chat completions server running locally:
+#   Ollama     http://localhost:11434/v1   (ollama pull qwen2.5:7b)
+#   llama.cpp  http://localhost:8080/v1    (llama-server -m model.gguf)
+#   LM Studio  http://localhost:1234/v1
+# Set enabled = false (or run with --no-llm) to play with plain template messages. A hosted model's api_key goes
+# in keys.toml under [llm]. compose's ollama-pull downloads the model named here (DIPLOBOT_LLM_MODEL overrides it).
+enabled = true
+base_url = "http://localhost:11434/v1"
+model = "qwen2.5:7b"
+temperature = 0.7
+timeout = 180
+
+[policy]
+# The policy network that chooses orders for bots whose planner is "policy" (compose.yml's `policy` service;
+# `docker compose up -d policy` serves it on localhost:8765). DIPLOBOT_POLICY_URL overrides it.
+url = "http://localhost:8765"
+samples = 8          # order sets the network draws per decision; the most likely one is played
+temperature = 0.5
+timeout = 10
+
+# One [[bots]] entry per webDiplomacy account the bot plays; its API key comes from keys.toml.
+# persona: a preset name ("obedient": does whatever a human player asks, as far as the rules allow), or a sentence
+# describing the bot's voice, which negotiates the standard way. `voice` overrides a preset's voice.
+# planner = "heuristic" (or "policy") overrides the top-level planner for one bot.
+# botgamecreate.php ("Create a new game against bots") seats bot accounts named dipgpt*, so list every one of them.
+
+[[bots]]
+name = "dipgpt1"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt2"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt3"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt4"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt5"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt6"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt7"
+persona = "obedient"
+
+# A non-bot account for talking to the bots from the command line (`diplobot say`); `local setup` creates it
+[tester]
+name = "tester1"

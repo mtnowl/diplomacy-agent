@@ -4,8 +4,11 @@ diplobot plays full-press Diplomacy on a webDiplomacy server, including a local 
 human players in natural language using a language model that runs on your own machine (Ollama, llama.cpp,
 LM Studio or anything else with an OpenAI-compatible API), and it always submits legal orders.
 
-It is not a strong player. It knows the rules, plays sensible heuristic moves, makes and keeps agreements, and
-remembers who betrayed it.
+Its orders come from a policy network trained on human games: Meta's no-press Diplodocus model, run on the CPU in
+its own container. The bot's negotiating sits on top: whatever it agrees to (a support, a demilitarised zone,
+peace, or with the obedient persona whatever a human asks) is forced on the network, which plays the rest of the
+bot's units around it. A simpler heuristic planner is there too, chosen per bot in the config. The bot makes and
+keeps agreements, and remembers who betrayed it.
 
 ## How it works
 
@@ -16,8 +19,9 @@ remembers who betrayed it.
  loader ──► GameState ──► orders.py: every legal order for each unit (mirrors the server's validation)
                  │                         │
                  │                         ▼
-                 │        strategy.py: heuristic planner picks orders from the legal options,
-                 │                     shaped by agreements (peace, DMZs, promised supports)
+                 │        policy.py: the policy network (policy/server.py) picks orders, with agreements as
+                 │                   constraints: promised orders forced, DMZs and friends' ground off limits.
+                 │                   dipnet.py translates. (Or strategy.py's heuristic planner, if configured)
                  ▼
  press.py: LLM turns incoming messages into structured proposals ──► engine decides (legal? sensible?
            trustworthy?) ──► LLM writes an in-character reply. Also opens conversations and calls out
@@ -39,6 +43,21 @@ remembers who betrayed it.
   somewhere we need, records the agreements, and the model writes the reply. Promised supports are then actually
   ordered, and agreed DMZs and peace are respected by the planner. If someone breaks an agreement, the bot notices
   from the turn history, tells them so, and treats them as an enemy.
+- **Strategy.** The policy network (`policy/`, Meta's [Diplodocus](https://arxiv.org/abs/2210.05492) policy from
+  [diplomacy_cicero](https://github.com/facebookresearch/diplomacy_cicero), 8M parameters, about 15 ms per decision
+  on a CPU) chooses orders for every phase. For each unit the bot sends the orders it may be given: its legal
+  options from `orders.py`, minus what its agreements and goals rule out (DMZs; the units and centres of powers
+  it's sparing; moving off a place it was told to defend), or just the order it promised ("move out" allows only
+  moves out, avoiding what was named). The service deletes every other candidate before the network decodes, so a
+  promise is always kept, and the network, which picks one unit at a time, plays the others around it. Attack and
+  take goals choose among the network's samples (drawn more widely while a goal is active): "attack Italy only"
+  sends Austria's opening fleet to Venice instead of Albania. The network samples with the bot's per-phase seed,
+  so the plan a reply previews is the plan that's ordered. There is no fallback: if the
+  service is down, the map isn't Classic or an answer can't be played, the bot logs an error and submits nothing
+  for that game until its next poll. The model files are licensed CC-BY-NC 4.0 (non-commercial).
+  `planner = "heuristic"` uses `strategy.py`'s own planner instead (it knows the rules and plays sensibly, but
+  isn't strong: in six no-press test games of one network-driven country against six heuristic ones, the network
+  won five outright and was tied for the most centres when the sixth stalled).
 - **Orders from players.** Orders written out in a message (*"rum-bud, tri s rum-bud"*, *"move Paris to Picardy"*,
   *"hold bla"*, *"move out of Denmark"*, *"get out of the Balkans"*, *"nth convoys lon-bel"*) are read exactly,
   without the model; the model, which sees the board and the recent conversation, reads the rest (*"all of them"*,
@@ -56,6 +75,9 @@ remembers who betrayed it.
 
 - Python 3.11+ and `requests` (`pip install -r requirements.txt`)
 - A webDiplomacy server. For the local docker stack, a checkout of webDiplomacy with docker.
+- The policy service: `docker compose up -d policy` builds it (several minutes the first time: PyTorch, the dipcc
+  engine and about 250 MB of model files) and serves it on `localhost:8765`. Not needed if every bot is set to
+  `planner = "heuristic"`.
 - A local model server. With docker: `docker run -d --name ollama -p 127.0.0.1:11434:11434 -v ollama:/root/.ollama
   ollama/ollama` then `docker exec ollama ollama pull qwen2.5:7b`. `qwen2.5:3b` is about twice as fast on a CPU
   with somewhat clumsier prose. Any OpenAI-compatible endpoint works; set `[llm] base_url` and `model`.
@@ -70,8 +92,8 @@ docker compose up
 ```
 
 That starts webDiplomacy (its own `docker-compose.yml`, included as it is), builds its game board, starts Ollama and
-downloads the model, creates the `dipgpt*` bot accounts and an account for you, writes `config.toml`, starts the bots
-and finally prints:
+downloads the model, creates the accounts of the bots configured in `diplobot.toml` (and one for you), writes their API
+keys to `keys.toml`, starts the bots and finally prints:
 
 ```
   webDiplomacy is up:  http://localhost:43000
@@ -84,16 +106,17 @@ and press Create: the other six countries are diplobot bots. Write to them in th
 orders; a turn moves on as soon as everyone is ready (bots ready up after `negotiation_seconds`, or within a couple
 of seconds of you marking your orders ready, whichever comes first).
 
-The first run takes a while (the database install, the board build and a few GB of model); after that it's up in
-seconds. `docker compose up -d` runs it in the background; `docker compose logs ready` shows the URL again and
+The first run takes a while (the database install, the board build, the policy network's image and a few GB of
+language model); after that it's up in seconds. `docker compose up -d` runs it in the background; `docker compose logs ready` shows the URL again and
 `docker compose logs -f bots` follows the bots.
 
 **Stop it with `docker compose stop`, not `down`.** webDiplomacy's database lives inside its container, so removing
 the containers throws away every game and account.
 
-Settings, in `.env` or the environment: `PLAYER_NAME` / `PLAYER_PASSWORD`, `DIPLOBOT_LLM_MODEL` (`qwen2.5:7b`;
-`qwen2.5:3b` is about twice as fast on a CPU), `BOTS`, `WEBDIP_DIR`. What each service does is described at the top
-of `compose.yml`. The bots play every active game their accounts are in, so old games they're still in share the
+The bots are configured in `diplobot.toml` (see [Configuration](#configuration)). The stack itself takes a few
+settings from `.env` or the environment: `PLAYER_NAME` / `PLAYER_PASSWORD`, `WEBDIP_DIR`, and `DIPLOBOT_LLM_MODEL` to
+try another model without editing `diplobot.toml` (`qwen2.5:3b` is about twice as fast on a CPU as the 7B). What each
+service does is described at the top of `compose.yml`. The bots play every active game their accounts are in, so old games they're still in share the
 model's time with yours.
 
 Why the extra services: a fresh install refuses to process games until an admin clicks "Continue processing now",
@@ -106,7 +129,8 @@ to users holding a place in the bot game queue. `init` (`tools/wd_init.php`) and
 cd ../webDiplomacy && docker compose --profile core up -d     # wait for READY in gamemaster-entrypoint.txt
 cd -
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m diplobot local setup --bots 6            # bot accounts + API keys -> config.toml
+.venv/bin/python -m diplobot local setup                    # diplobot.toml's bots get accounts; keys -> keys.toml
+docker compose up -d policy                                  # the policy network, on localhost:8765
 .venv/bin/python -m diplobot local player me --password secret   # an account to log on with
 .venv/bin/python -m diplobot run                             # leave this running
 ```
@@ -115,12 +139,15 @@ Then log on at http://localhost:43000 and create the game on http://localhost:43
 needs a place in the bot game queue: follow the page's "join the queue" link), or have diplobot create it:
 `.venv/bin/python -m diplobot local create-game --bots 6 --human me --phase-minutes 1440`.
 
-To watch bots play each other (with no press: bots only talk to humans): `local setup --bots 7`, then `local create-game --bots 7 --phase-minutes 60`.
+To watch bots play each other (with no press: bots only talk to humans): `local create-game --bots 7 --phase-minutes 60`.
+To compare the two planners, `configs/compare-planners.toml` seats one bot on the policy network against six on the
+heuristic planner (the commands are at the top of the file).
 
 ## Using it with any webDiplomacy server
 
 Only the site URL and API keys are needed. Ask the site admin for an API key per bot account (a row in
-`wD_ApiKeys`), put them in `config.toml` (see `config.example.toml`), and run `python -m diplobot run`. The bot plays
+`wD_ApiKeys`), name the accounts in `diplobot.toml` (or a `diplobot.local.toml` beside it) along with `server_url`,
+put the keys in `keys.toml` under `[keys]` (`account = "key"`), and run `python -m diplobot run`. The bot plays
 every active game its accounts are members of. Bot accounts can join open games with `game/join`; on a dev stack
 `local create-game` seats them directly.
 
@@ -129,17 +156,30 @@ every active game its accounts are members of. Bot accounts can join open games 
 | Command | What it does |
 |---|---|
 | `run [--once] [--game N] [--no-llm]` | Play: poll the server and act for every configured account |
+| any command `-c FILE [-c FILE ...]` | Read these settings files instead of `diplobot.toml` + `diplobot.local.toml` (later ones win) |
 | `check --game N` | Submit every generated order in game N and verify the server accepts each one (overwrites the bots' saved orders for that phase) |
 | `say --game N --to France "message" [--wait 120]` | Send a message as the `[tester]` account and wait for the reply |
-| `local setup [--bots 6] [--tester NAME] [--model M]` | Create bot accounts and API keys on the docker stack, write `config.toml` |
+| `local setup [--tester NAME]` | Create the configured bots' accounts (and the tester's) on the docker stack; write their API keys to `keys.toml` |
 | `local player NAME --password PW` | Create an account to log on to the site with (an admin) |
-| `local create-game [--bots 7] [--human NAME] [--with-tester] [--phase-minutes N]` | Create and start a game |
+| `local create-game [--bots 7] [--human NAME] [--with-tester] [--phase-minutes N] [--press P]` | Create and start a game with the first N configured bots |
 | `local make-admin NAME` | Make a registered user an admin |
 | `local unpause` | Re-enable game processing after the stack has been down for a while |
 
 ## Configuration
 
-See `config.example.toml`. The main knobs:
+Everything but secrets is in the repository:
+
+- `diplobot.toml`: the settings and the bots (account names, personas, planners), commented. Edit it to change how
+  the bots play; `docker compose restart bots` picks changes up.
+- `configs/`: variations layered on top with `-c diplobot.toml -c configs/NAME.toml` (tables merge key by key; a
+  `[[bots]]` list replaces the base one): `compare-planners.toml` (the planner comparison) and `obedient-test.toml`
+  (obedient bots and a tester account to command them).
+- `diplobot.local.toml` (optional, not committed): your own changes, read after `diplobot.toml`.
+- `keys.toml` (not committed): API keys by account name under `[keys]`, the `[tester]`'s key, and an `[llm]
+  api_key` for a hosted model. `local setup` writes it for a local stack; `keys_file` or `DIPLOBOT_KEYS_FILE` moves
+  it.
+
+The main knobs:
 
 - `negotiation_seconds`: how long bots talk before readying their movement orders (orders are saved from the
   first poll, so nothing is missed if the deadline comes first). Once every human player is ready the bots ready up
@@ -148,6 +188,14 @@ See `config.example.toml`. The main knobs:
   an offer: each proposes peace to you once (again only after an agreed peace lapses), and after the first spring a
   bot only starts a conversation to offer peace or an alliance, never just to suggest a demilitarised zone.
 - `[llm]`: model server and model. `enabled = false` or `--no-llm` plays with template messages.
+- `planner`: how bots choose orders, `"policy"` (the default: the policy network) or `"heuristic"`; a `[[bots]]`
+  entry can set its own, e.g. to compare the two. `DIPLOBOT_PLANNER` overrides the default. `run` refuses to start
+  if a policy bot has no service to talk to.
+- `[policy]`: `url` of the policy service (`DIPLOBOT_POLICY_URL` overrides it), `samples` (order sets drawn per
+  decision; the most likely is played, with a small bonus for one that uses a support someone promised us),
+  `temperature`, and `startup_wait_seconds` (how long `run` waits for the service). The service's `POLICY_MODEL`
+  environment variable picks the checkpoint: `/models/diplodocus_high_rl_policy.ckpt` (the default) or
+  `/models/no_press_human_imitation_policy.ckpt`.
 - `[[bots]] persona`: a preset name, or a sentence describing the bot's voice (which plays the standard way: every
   proposal weighed on its merits). `voice` optionally overrides a preset's default voice. Presets:
 
@@ -161,7 +209,8 @@ all-bot game there is no press at all.
 ## Development
 
 ```bash
-.venv/bin/python -m pytest          # unit tests: map, rules, planner, press decisions, memory
+.venv/bin/python -m pytest          # unit tests: map, rules, planners, DipNet translation, press decisions, memory
+DIPLOBOT_POLICY_URL=http://localhost:8765 .venv/bin/python -m pytest tests/test_policy_live.py   # the real network
 .venv/bin/python -m diplobot check --game 3   # rules vs. the live server
 ```
 
@@ -175,12 +224,27 @@ What has been checked against a local webDiplomacy docker stack (2026-11-19):
   its orders, an impossible support request refused with the reason, a legal support request accepted and
   actually ordered, and a broken DMZ noticed and called out the next turn.
 
+The policy network, checked the same way (2026-11-20):
+
+- Six no-press games, one country on the network against six on the heuristic planner: the network won five
+  (England, France, Italy, Germany, Turkey; 18 to 20 centres between 1908 and 1917); in the sixth (Austria) the
+  board stalled with it tied for the most centres. A seventh game with every country on the network ran past 1910.
+  No order was rejected and, once the service's handling of orders outside its vocabulary was fixed, no planning
+  error occurred.
+- A press game with six obedient bots on the network: asked by a human, France played A Paris -> Picardy (and the
+  network moved A Marseilles to Burgundy instead of supporting Paris there), Austria supported the human's
+  Warsaw -> Galicia, and Turkey, asked to keep the Black Sea empty, took its fleet to Constantinople instead.
+
 On a CPU without a GPU, `qwen2.5:3b` takes roughly 5 to 15 seconds per message handled and `qwen2.5:7b` roughly
 10 to 30; the 7B writes noticeably better and follows its instructions more closely.
 
 `tools/wd_local.php` is the PHP helper `local create-game` pipes into the php-fpm container, and `tools/wd_init.php`
 the one compose's `init` service and `local setup` / `local player` run; neither is ever served.
 
-Known limits: Classic map only is tested (the code reads any variant's `variant.json`, but webDiplomacy restricts
+Known limits: the policy network knows only the Classic map (use the heuristic planner for others) and plays
+without search (Diplodocus's search needs a GPU and minutes per move), so it plays like a strong human's first
+instinct rather than full Diplodocus; it doesn't take into account what other powers have promised us beyond a
+promised support; it can only choose orders `orders.py` generates, so it never convoys through another power's
+fleets, through a longer chain than the shortest, or supports a convoyed move. Classic map only is tested (the code reads any variant's `variant.json`, but webDiplomacy restricts
 API bots to variants 1, 15 and 23); the planner doesn't search ahead; supports for other powers' convoyed moves
 aren't offered; public (global) press is read but not answered.

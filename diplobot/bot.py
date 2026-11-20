@@ -13,9 +13,10 @@ from .llm import LLM
 from .loader import LoadedGame, clean_text, load_game
 from .memory import GameMemory, offer_keys
 from .orders import Order
+from .policy import PolicyClient, PolicyError, PolicySettings, make_planner
 from .press import Negotiator, find_betrayals
 from .state import all_ready
-from .strategy import Planner, choose_target
+from .strategy import choose_target
 
 log = logging.getLogger("diplobot")
 
@@ -23,12 +24,16 @@ PRIVATE_PRESS = ("Regular", "RulebookPress")
 
 
 class DiploBot:
-    def __init__(self, cfg: Config, account: BotConfig, llm: LLM | None, only_games: set[int] | None = None):
+    def __init__(self, cfg: Config, account: BotConfig, llm: LLM | None, only_games: set[int] | None = None,
+                 policy: PolicyClient | None = None):
         self.cfg = cfg
         self.only_games = only_games
         self.account = account
         self.llm = llm
         self.client = WebDipClient(cfg.server_url, account.api_key)
+        self.planner = account.resolved_planner(cfg.planner)
+        self.policy = policy
+        self.policy_settings = PolicySettings(samples=cfg.policy.samples, temperature=cfg.policy.temperature)
         self.log = logging.getLogger(f"diplobot.{account.name}")
         # games where our orders are saved but not ready: gameID -> (status.json URL, the humans' countries)
         self.waiting: dict[int, tuple[str, set[int]]] = {}
@@ -66,6 +71,9 @@ class DiploBot:
     def _play_safely(self, game_id: int) -> None:
         try:
             self.play_game(game_id)
+        except PolicyError as exc:
+            self.log.error("Game %s: the policy planner failed, so no orders were submitted (will try again next "
+                           "poll): %s", game_id, exc)
         except WebDipError as exc:
             if exc.status == 400 and ("Invalid turn" in exc.message or "Invalid phase" in exc.message):
                 self.log.info("Game %s moved on while we were thinking; will catch up next poll", game_id)
@@ -101,7 +109,8 @@ class DiploBot:
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
         plan_seed = hash((game_id, s.me, phase_key))
         nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
-                          rng=random.Random(plan_seed), plan_seed=plan_seed)
+                          rng=random.Random(plan_seed), plan_seed=plan_seed,
+                          plan_with=lambda r: self._plan(s, r, plan_seed))
         if not nego.persona.holds_grudges and mem.enemies:
             mem.enemies = []        # e.g. memory from before the persona changed: no grudges, old or new
 
@@ -115,7 +124,7 @@ class DiploBot:
             # re-pick each spring if the target is someone we've since made peace with
             mem.target = choose_target(s, rel)
         rel.target = mem.target
-        plan = Planner(s, rel, seed=plan_seed).plan()
+        plan = self._plan(s, rel, plan_seed)
 
         # Talk: answer what came in, then open conversations of our own
         if press_ok:
@@ -127,7 +136,7 @@ class DiploBot:
                 mem.openers_sent_phase = phase_key
             if changed:
                 rel = mem.relations(s.turn, phase_key)
-                plan = Planner(s, rel, seed=plan_seed).plan()
+                plan = self._plan(s, rel, plan_seed)
             if mem.draw_voted and s.phase == "Diplomacy":
                 self._vote_draw(s, mem, tag)
 
@@ -144,6 +153,9 @@ class DiploBot:
         mem.save(path)
 
     # ------------------------------------------------------------------ pieces
+    def _plan(self, s, rel, seed: int):
+        return make_planner(self.planner, s, rel, seed, self.policy, self.policy_settings).plan()
+
     def _review_last_turn(self, lg: LoadedGame, mem: GameMemory, nego: Negotiator, tag: str, press_ok: bool):
         """Once per adjudicated movement phase: did anyone break an agreement with us, or keep a promise?"""
         s = lg.state
@@ -352,7 +364,26 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
         else:
             log.warning("Language model at %s is not reachable; messages will use plain templates until it is",
                         cfg.llm.base_url)
-    bots = [DiploBot(cfg, acct, llm, only_games) for acct in cfg.bots]
+    policy = None
+    policy_bots = [b.name for b in cfg.bots if b.resolved_planner(cfg.planner) == "policy"]
+    if policy_bots:
+        if not cfg.policy.url:
+            raise SystemExit(f"{', '.join(policy_bots)} use the policy planner, but [policy] url is not set "
+                             "(or set planner = \"heuristic\")")
+        policy = PolicyClient(cfg.policy.url, timeout=cfg.policy.timeout)
+        model = None
+        for _ in range(cfg.policy.startup_wait_seconds):
+            model = policy.health()
+            if model:
+                break
+            time.sleep(1)
+        if not model:
+            raise SystemExit(f"The policy service at {cfg.policy.url} is not answering")
+        log.info("Policy network %s at %s chooses orders for %s", model, cfg.policy.url, ", ".join(policy_bots))
+    heuristic_bots = [b.name for b in cfg.bots if b.name not in policy_bots]
+    if heuristic_bots:
+        log.info("The heuristic planner chooses orders for %s", ", ".join(heuristic_bots))
+    bots = [DiploBot(cfg, acct, llm, only_games, policy) for acct in cfg.bots]
     if not bots:
         raise SystemExit("No bots configured: add [[bots]] entries with API keys to the config file")
     log.info("Running %d bot(s) against %s: %s", len(bots), cfg.server_url, ", ".join(b.account.name for b in bots))

@@ -89,7 +89,7 @@ class FakeClient:
 
 
 def _bot(persona="obedient"):
-    bot = DiploBot(Config(), BotConfig("dipgpt1", "key", persona=persona), llm=None)
+    bot = DiploBot(Config(), BotConfig("dipgpt1", "key", persona=persona, planner="heuristic"), llm=None)
     bot.client = FakeClient()
     return bot
 

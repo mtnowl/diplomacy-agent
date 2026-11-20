@@ -1,0 +1,48 @@
+# One bot on the policy network against six on the heuristic planner, in no-press games (the README's strength
+# test). Layer it over the main settings:
+#
+#   python -m diplobot local setup -c diplobot.toml -c configs/compare-planners.toml
+#   python -m diplobot local create-game -c diplobot.toml -c configs/compare-planners.toml --press NoPress --phase-minutes 60
+#   python -m diplobot run -c diplobot.toml -c configs/compare-planners.toml --game N
+#
+# Its own accounts (dippol*), so the bots playing the main dipgpt* accounts aren't involved.
+data_dir = ".diplobot-compare"
+poll_seconds = 3
+
+[llm]
+enabled = false      # no press between bots, so no language model needed
+
+[[bots]]
+name = "dippol1"
+planner = "policy"
+persona = "a warm, plain-spoken diplomat who values long-term partnerships and keeps their word"
+
+[[bots]]
+name = "dippol2"
+planner = "heuristic"
+persona = "a cautious, polite strategist who prefers clear, concrete agreements"
+
+[[bots]]
+name = "dippol3"
+planner = "heuristic"
+persona = "a charming, slightly theatrical aristocrat who loves grand alliances"
+
+[[bots]]
+name = "dippol4"
+planner = "heuristic"
+persona = "a blunt, practical general who respects strength and dislikes waffle"
+
+[[bots]]
+name = "dippol5"
+planner = "heuristic"
+persona = "a friendly, upbeat negotiator who always looks for a win-win deal"
+
+[[bots]]
+name = "dippol6"
+planner = "heuristic"
+persona = "a reserved, calculating statesman who speaks briefly and precisely"
+
+[[bots]]
+name = "dippol7"
+planner = "heuristic"
+persona = "a proud but fair ruler who is generous to friends and unforgiving to traitors"

@@ -1,0 +1,43 @@
+# Six obedient bots on the policy network and a tester account to give them orders from the command line:
+#
+#   python -m diplobot local setup -c diplobot.toml -c configs/obedient-test.toml
+#   python -m diplobot local create-game -c diplobot.toml -c configs/obedient-test.toml --bots 6 --with-tester --phase-minutes 60
+#   python -m diplobot run -c diplobot.toml -c configs/obedient-test.toml --game N &
+#   python -m diplobot say -c diplobot.toml -c configs/obedient-test.toml --game N --to France "Move Paris to Picardy" --wait 60
+#
+# Messages are read without the language model (enable it to test free-form instructions); negotiation lasts long
+# enough to talk.
+data_dir = ".diplobot-obedient"
+poll_seconds = 3
+negotiation_seconds = 600
+planner = "policy"
+
+[llm]
+enabled = false
+
+[tester]
+name = "dippoltester"
+
+[[bots]]
+name = "dippol1"
+persona = "obedient"
+
+[[bots]]
+name = "dippol2"
+persona = "obedient"
+
+[[bots]]
+name = "dippol3"
+persona = "obedient"
+
+[[bots]]
+name = "dippol4"
+persona = "obedient"
+
+[[bots]]
+name = "dippol5"
+persona = "obedient"
+
+[[bots]]
+name = "dippol6"
+persona = "obedient"

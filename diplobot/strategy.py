@@ -341,19 +341,21 @@ class Planner:
                 committed.add(v)
                 need -= 1
 
-    def plan_movement(self) -> Plan:
+    def promises(self, units: list[Unit], options: dict[Unit, list[Order]], resolve_leave: bool = True
+                 ) -> tuple[dict[Unit, Order], set[int], list[str], set[Unit], list[tuple["PromisedOrder", Unit]]]:
+        """The orders we promised, then the supports we promised. Returns (orders by unit, parent ids those orders
+        claim, notes, the units they fix, and the 'leave' promises left for the caller to resolve). With
+        resolve_leave, this picks each leaving unit's move itself (the heuristic way) and the last list is empty;
+        without, those units are kept out of the promised supports and left to the caller."""
         s, m = self.s, self.m
-        units = s.my_units
-        options = {u: unit_options(s, u) for u in units}
         assigned: dict[Unit, Order] = {}
         notes: list[str] = []
         claimed: set[int] = set()
-
-        # 1. Orders and supports we promised come first. A promised order is never changed by a later step.
         convoyed = {(p.helped, p.to) for p in self.rel.promised_orders if p.action == "convoy"}
         leaving = []
         for po in self.rel.promised_orders:
-            u = next((u for u in units if m.parent(u.terr) == po.unit and u not in assigned), None)
+            u = next((u for u in units if m.parent(u.terr) == po.unit and u not in assigned
+                      and all(u is not lu for _, lu in leaving)), None)
             if u is None:
                 continue
             if po.action == "leave":
@@ -365,7 +367,7 @@ class Planner:
                 assigned[u] = match
                 claimed.add(m.parent(match.to) if match.type == "Move" else po.unit)
                 notes.append(f"doing as {m.country_name(po.country)} asked: {match.describe(s)}")
-        for po, u in leaving:
+        for po, u in (leaving if resolve_leave else []):
             moves = [o for o in options[u] if o.type == "Move" and m.parent(o.to) not in claimed
                      and m.parent(o.to) not in po.avoid]
             # not into a space one of our own units stays in, and by land or sea before by convoy
@@ -378,9 +380,10 @@ class Planner:
                 assigned[u] = best
                 claimed.add(m.parent(best.to))
                 notes.append(f"doing as {m.country_name(po.country)} asked: {best.describe(s)}")
+        unresolved = [] if resolve_leave else leaving
         for country, frm, to in self.rel.promised_supports:
             for u in units:
-                if u in assigned:
+                if u in assigned or any(u is lu for _, lu in unresolved):
                     continue
                 want_type = "Support hold" if to is None else "Support move"
                 match = next((o for o in options[u] if o.type == want_type and
@@ -389,7 +392,15 @@ class Planner:
                     assigned[u] = match
                     notes.append(f"keeping promise to {m.country_name(country)}: {match.describe(s)}")
                     break
-        fixed = set(assigned)
+        return assigned, claimed, notes, set(assigned), unresolved
+
+    def plan_movement(self) -> Plan:
+        s, m = self.s, self.m
+        units = s.my_units
+        options = {u: unit_options(s, u) for u in units}
+
+        # 1. Orders and supports we promised come first. A promised order is never changed by a later step.
+        assigned, claimed, notes, fixed, _ = self.promises(units, options)
 
         # 2. Greedy holds and moves
         scored = []
