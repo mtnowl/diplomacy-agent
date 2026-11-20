@@ -22,6 +22,8 @@ Burgundy instead of supporting Paris there.
 import json
 import logging
 import os
+import signal
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -172,6 +174,8 @@ def main():
     POLICY = Policy(MODEL)
     port = int(os.environ.get("POLICY_PORT", "8765"))
     log.info("listening on :%d", port)
+    # As a container's main process Python ignores SIGTERM, so `docker compose stop` would wait 10 s and kill it
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 
