@@ -126,6 +126,9 @@ class DiploBot:
             if mem.draw_voted and s.phase == "Diplomacy":
                 self._vote_draw(s, mem, tag)
 
+        for problem in plan.broken:
+            self.log.warning("%s promise not kept: %s", tag, problem)
+
         # Orders
         ready = self._ready(lg, mem, press_ok, now)
         self._submit(lg, mem, plan.orders, ready, tag, plan.notes)
@@ -186,10 +189,11 @@ class DiploBot:
             settled = nego.settle_pending(sender, interp)
             decisions = nego.decide(sender, interp, plan)
             if settled or any(d.accepted and d.proposal.type in ("peace", "alliance", "dmz", "support_request",
-                                                                  "support_offer") for d in decisions):
+                                                                  "support_offer", "order") for d in decisions):
                 changed = True
-            summary = "; ".join(f"{d.proposal.type}={'yes' if d.accepted else 'no'}" for d in decisions
-                                if d.proposal.type not in ("other", "question"))
+            summary = "; ".join(f"{d.proposal.type}={'yes' if d.accepted else 'no'}"
+                                + (f" ({', '.join(d.orders)})" if d.orders else f" ({d.reason})" if not d.accepted else "")
+                                for d in decisions if d.proposal.type not in ("other", "question"))
             self.log.info("%s    understood: %s%s%s", tag, interp.summary,
                           f" | decided: {summary}" if summary else "",
                           f" | agreed to our proposal: {', '.join(settled)}" if settled else "")

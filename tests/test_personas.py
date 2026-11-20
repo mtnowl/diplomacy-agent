@@ -53,23 +53,23 @@ def test_move_request_is_parsed_promised_and_planned(gmap, game_json):
     s = make_state(gmap, game_json, "France", units=[
         ("France", "Army", "Paris"), ("France", "Army", "Marseilles"), ("France", "Fleet", "Brest")])
     props = regex_interpret(s, "Please move your army in Paris to Picardy, and hold Marseilles.")
-    assert [(p.type, p.frm and gmap.name(p.frm), p.to and gmap.name(p.to)) for p in props] == \
-        [("move_request", "Paris", "Picardy")]
-    props += regex_interpret(s, "Could you hold Marseilles this turn?")
-    assert props[-1].type == "move_request" and props[-1].frm == gmap.find("Marseilles") and props[-1].to is None
+    assert [(p.type, p.action, gmap.name(p.unit), p.to and gmap.name(p.to)) for p in props] == \
+        [("order", "move", "Paris", "Picardy"), ("order", "hold", "Marseilles", None)]
     assert regex_interpret(s, "I will move Munich to Burgundy") == []     # not one of our units
 
     std = Negotiator(None, s, GameMemory(game_id=1, country=FRANCE)).decide(ENGLAND, Interpretation("", props), None)
-    assert not any(d.accepted for d in std if d.proposal.type != "draw")   # a draw depends on the board
+    assert not any(d.accepted for d in std)
 
     mem = GameMemory(game_id=1, country=FRANCE)
     d = Negotiator(None, s, mem, persona="obedient").decide(ENGLAND, Interpretation("", props), None)
     assert all(x.accepted for x in d)
+    assert [o for x in d for o in x.orders] == ["A Paris -> Picardy", "A Marseilles holds"]
     for seed in range(10):
         plan = Planner(s, mem.relations(s.turn, "0-Diplomacy"), seed=seed).plan()
         by_unit = {gmap.name(o.terr): o for o in plan.orders}
         assert by_unit["Paris"].type == "Move" and gmap.parent(by_unit["Paris"].to) == gmap.find("Picardy")
         assert by_unit["Marseilles"].type == "Hold"
+        assert plan.broken == []
 
 
 def test_planner_leaves_a_dmz_it_is_sitting_in(gmap, game_json):
