@@ -1,0 +1,177 @@
+"""How well the language model reads terse Diplomacy messages: abbreviations and order notation.
+
+Runs each message through the bot's reader (model only, no keyword reader) against the configured model and scores
+it against the expected reading. Run it where the model is reachable, e.g. in the bots container:
+
+    docker compose exec -T bots python tools/eval_reading.py [--runs 3] [--only SUBSTRING] [-v]
+
+Only orders, support requests, keep-out (dmz) proposals and standing goals are scored; peace, questions and the like
+are ignored.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
+try:
+    import pytest  # noqa: F401  (the test helpers import it; the bots container doesn't have it)
+except ImportError:
+    import types
+    sys.modules["pytest"] = types.SimpleNamespace(fixture=lambda *a, **k: (lambda f: f))
+
+from conftest import COUNTRIES, make_state  # noqa: E402
+import json  # noqa: E402
+
+from diplobot.config import Config  # noqa: E402
+from diplobot.llm import LLM, LLMError  # noqa: E402
+from diplobot.mapdata import GameMap  # noqa: E402
+from diplobot.memory import GameMemory  # noqa: E402
+from diplobot.press import Negotiator  # noqa: E402
+
+FIX = ROOT / "tests" / "fixtures"
+START = None        # the S1901 board
+FRANCE_MID = [("France", "Fleet", "English Channel"), ("France", "Army", "Picardy"), ("France", "Army", "Burgundy"),
+              ("France", "Fleet", "Mid-Atlantic Ocean"), ("England", "Fleet", "North Sea"),
+              ("England", "Army", "Wales"), ("Germany", "Army", "Ruhr"), ("Germany", "Army", "Munich")]
+RUSSIA_START = None
+ITALY_MID = [("Italy", "Fleet", "Ionian Sea"), ("Italy", "Army", "Apulia"), ("Italy", "Army", "Venice"),
+             ("Italy", "Fleet", "Tyrrhenian Sea"), ("Austria", "Army", "Trieste"), ("Austria", "Army", "Serbia"),
+             ("Turkey", "Fleet", "Aegean Sea"), ("Turkey", "Army", "Bulgaria")]
+
+# (we are, sender, board, message, expected readings[, readings that may also appear])
+# a reading: ("order", unit, action, from, to) | ("support_request", from, to) | ("dmz", territory, ...) |
+#            ("directive", action, power, exclusive, territory, ...)
+CASES = [
+    ("France", "England", START, "don't go to eng", [("dmz", "English Channel")]),
+    ("France", "England", START, "stay out of the channel", [("dmz", "English Channel")]),
+    ("France", "Germany", START, "keep out of bur and bel", [("dmz", "Belgium", "Burgundy")]),
+    ("France", "England", START, "bre-mao", [("order", "Brest", "move", None, "Mid-Atlantic Ocean")]),
+    ("France", "England", START, "F Bre - Eng", [("order", "Brest", "move", None, "English Channel")]),
+    ("France", "England", START, "par h", [("order", "Paris", "hold", None, None)]),
+    ("France", "Italy", START, "A Mar -> Spa", [("order", "Marseilles", "move", None, "Spain")]),
+    ("France", "England", START, "bre to pic, par to gas, mar h", [
+        ("order", "Brest", "move", None, "Picardy"), ("order", "Paris", "move", None, "Gascony"),
+        ("order", "Marseilles", "hold", None, None)]),
+    ("France", "England", START, "A Par - Bur, A Mar S A Par - Bur", [
+        ("order", "Paris", "move", None, "Burgundy"), ("order", "Marseilles", "support", "Paris", "Burgundy")]),
+    ("France", "England", START, "mar s par-bur", [("order", "Marseilles", "support", "Paris", "Burgundy")]),
+    ("France", "England", START, "A Par S A Mar", [("order", "Paris", "support", "Marseilles", None)]),
+    ("France", "Germany", START, "mar s mun-bur", [("order", "Marseilles", "support", "Munich", "Burgundy")]),
+    ("France", "Germany", START, "pls support mun-bur", [("support_request", "Munich", "Burgundy")]),
+    ("France", "England", START, "hold everything", [
+        ("order", "Brest", "hold", None, None), ("order", "Paris", "hold", None, None),
+        ("order", "Marseilles", "hold", None, None)]),
+    ("France", "England", FRANCE_MID, "eng c pic-lon", [("order", "English Channel", "convoy", "Picardy", "London")],
+     [("order", "Picardy", "move", None, "London")]),
+    ("France", "England", FRANCE_MID, "F ENG C A PIC - BEL, A BUR S A PIC - BEL", [
+        ("order", "English Channel", "convoy", "Picardy", "Belgium"),
+        ("order", "Burgundy", "support", "Picardy", "Belgium")],
+     [("order", "Picardy", "move", None, "Belgium")]),     # the convoyed army is ours, so its move is implied
+    ("France", "England", FRANCE_MID, "A Pic - Bel via convoy", [("order", "Picardy", "move", None, "Belgium")]),
+    ("France", "England", FRANCE_MID, "mao-wes, bur s ruh-bel", [
+        ("order", "Mid-Atlantic Ocean", "move", None, "Western Mediterranean"),
+        ("order", "Burgundy", "support", "Ruhr", "Belgium")]),
+    ("France", "England", FRANCE_MID, "eng s nth-bel", [("order", "English Channel", "support", "North Sea", "Belgium")]),
+    ("Russia", "England", RUSSIA_START, "F StP(sc) - Bot", [("order", "St. Petersburg", "move", None, "Gulf of Bothnia")]),
+    ("Russia", "Turkey", RUSSIA_START, "sev-rum, war-gal, mos-ukr", [
+        ("order", "Sevastopol", "move", None, "Rumania"), ("order", "Warsaw", "move", None, "Galicia"),
+        ("order", "Moscow", "move", None, "Ukraine")]),
+    ("Russia", "Turkey", RUSSIA_START, "dmz bla", [("dmz", "Black Sea")]),
+    ("Italy", "Turkey", ITALY_MID, "ion c apu-gre", [("order", "Ionian Sea", "convoy", "Apulia", "Greece")]),
+    ("Italy", "Turkey", ITALY_MID, "tys-wes, ven h, ion s aeg-gre", [
+        ("order", "Tyrrhenian Sea", "move", None, "Western Mediterranean"), ("order", "Venice", "hold", None, None),
+        ("order", "Ionian Sea", "support", "Aegean Sea", "Greece")]),
+    ("Italy", "Austria", ITALY_MID, "don't move to tyr or tri", [("dmz", "Trieste", "Tyrolia")]),
+    # standing goals
+    ("France", "England", FRANCE_MID, "focus on italy", [("directive", "attack", "Italy", True)]),
+    ("France", "England", FRANCE_MID, "concentrate on germany", [("directive", "attack", "Germany", True)]),
+    ("France", "England", FRANCE_MID, "go after germany", [("directive", "attack", "Germany", False)]),
+    ("France", "England", FRANCE_MID, "attack italy only", [("directive", "attack", "Italy", True)]),
+    ("France", "England", FRANCE_MID, "leave germany alone", [("directive", "avoid", "Germany", False)]),
+    ("Italy", "Turkey", ITALY_MID, "take tri", [("directive", "take", None, False, "Trieste")]),
+]
+
+
+class Recording:
+    """The model, keeping its last answer."""
+
+    def __init__(self, llm):
+        self.llm, self.last = llm, None
+
+    def chat_json(self, *a, **k):
+        self.last = self.llm.chat_json(*a, **k)
+        return self.last
+
+    def chat(self, *a, **k):
+        return self.llm.chat(*a, **k)
+
+
+def board(gmap, game_json, country, units):
+    return make_state(gmap, game_json, country, units=units)
+
+
+def readings(gmap, interp) -> set:
+    n = lambda t: gmap.name(t) if t else None   # noqa: E731
+    out = set()
+    for p in interp.proposals:
+        if p.type == "order":
+            out.add(("order", n(p.unit), p.action, n(p.frm), n(p.to)))
+        elif p.type == "support_request":
+            out.add(("support_request", n(p.frm), n(p.to)))
+        elif p.type == "dmz":
+            out.add(("dmz", *sorted(n(t) for t in p.territories)))
+        elif p.type == "directive":
+            out.add(("directive", p.action, gmap.country_name(p.against) if p.against else None, bool(p.exclusive),
+                     *sorted(n(t) for t in p.territories)))
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--runs", type=int, default=3, help="readings per message (the model samples)")
+    ap.add_argument("--only", default="", help="only messages containing this text")
+    ap.add_argument("-v", "--verbose", action="store_true", help="show every wrong reading")
+    args = ap.parse_args()
+    cfg = Config.load()
+    llm = LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
+    gmap = GameMap(json.loads((FIX / "classic_variant.json").read_text()))
+    game_json = json.loads((FIX / "s1901_game.json").read_text())
+    print(f"model {cfg.llm.model} at {cfg.llm.base_url}, {args.runs} run(s) per message")
+    right = total = 0
+    started = time.monotonic()
+    for country, sender, units, text, expected, *maybe in CASES:
+        if args.only and args.only not in text:
+            continue
+        s = board(gmap, game_json, country, units)
+        want = {tuple(x) for x in expected}
+        allowed = want | {tuple(x) for x in (maybe[0] if maybe else [])}
+        got_right, wrong = 0, []
+        for _ in range(args.runs):
+            raw = Recording(llm)
+            nego = Negotiator(raw, s, GameMemory(game_id=1, country=s.me), persona="obedient", keyword_reader=False)
+            try:
+                got = readings(gmap, nego.interpret(COUNTRIES[sender], text))
+            except LLMError as exc:
+                got = {("error", str(exc)[:60])}
+            if want <= got <= allowed:
+                got_right += 1
+            else:
+                wrong.append((got, raw.last))
+        right += got_right
+        total += args.runs
+        print(f"{got_right}/{args.runs}  {country:<7} <- {sender:<7} {text}")
+        if wrong and args.verbose:
+            print(f"        want {sorted(want)}")
+            for got, raw in wrong:
+                print(f"        got  {sorted(got, key=str)}")
+                print(f"        model said {json.dumps(raw.get('proposals') if isinstance(raw, dict) else raw)}")
+    print(f"\n{right}/{total} readings right ({100 * right / max(total, 1):.0f}%) "
+          f"in {time.monotonic() - started:.0f}s")
+
+
+if __name__ == "__main__":
+    main()

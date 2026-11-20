@@ -33,11 +33,29 @@ CLASSIC_ABBREVIATIONS = {
     "gol": "Gulf of Lyons", "emed": "Eastern Mediterranean", "wmed": "Western Mediterranean",
     "skagerrak": "Skagerrack", "lyons": "Gulf of Lyons", "st petersburg": "St. Petersburg",
     "saint petersburg": "St. Petersburg", "constantinople": "Constantinople", "mid atlantic": "Mid-Atlantic Ocean",
+    # other spellings players use
+    "lpl": "Liverpool", "liv": "Livonia", "lvo": "Livonia", "tyl": "Tyrolia", "nat": "North Atlantic Ocean",
+    "eme": "Eastern Mediterranean", "romania": "Rumania", "sebastopol": "Sevastopol", "skag": "Skagerrack",
+    "st pete": "St. Petersburg", "channel": "English Channel", "the channel": "English Channel",
+    "mid-atlantic": "Mid-Atlantic Ocean", "north atlantic": "North Atlantic Ocean", "western med": "Western Mediterranean",
+    "west med": "Western Mediterranean", "eastern med": "Eastern Mediterranean", "east med": "Eastern Mediterranean",
+    "gulf of lyon": "Gulf of Lyons", "lyon": "Gulf of Lyons", "adriatic": "Adriatic Sea", "aegean": "Aegean Sea",
+    "ionian": "Ionian Sea", "baltic": "Baltic Sea", "barents": "Barents Sea", "tyrrhenian": "Tyrrhenian Sea",
+    "bothnia": "Gulf of Bothnia", "heligoland": "Heligoland Bight", "helgoland": "Heligoland Bight",
 }
 
 # Abbreviations that are also everyday words in negotiation ("go to war", "are you a bot?", "thanks bud"). In free
 # text they only count as territories in an order-like context: "A War", "F Bot", "Mos - War".
 EVERYDAY_WORDS = {"war", "bot", "bud"}
+
+# a coast after a territory: "StP(sc)", "Spa/nc", "Bul EC", "spain north coast"
+_COAST_AFTER = re.compile(r"\s*[/(]?\s*(north|south|east|west|n|s|e|w)\s*c(?:oast)?\b\)?", re.I)
+# order letters and words as players write them: "Mar S Par - Bur", "Eng C Pic - Bel", "Par H"
+_ORDER_WORDS = {"s": "supports", "sup": "supports", "supp": "supports", "c": "convoys", "h": "holds"}
+_ORDER_WORD = re.compile(r"(?<![\w'])(supp?|[sch])(?![\w'])", re.I)
+# what puts an abbreviation that is also a country ("eng") on the map: "to eng", "F Eng", "Bre - Eng", "eng c ..."
+_PLACE_BEFORE = re.compile(r"(?:(?<![A-Za-z])(?:[AF]|to|into|in|of|from|through|via|enter|across)|[-–>→])\s*$", re.I)
+_PLACE_AFTER = re.compile(r"^\s*(?:[-–>→]|(?:[sch]|supp?|holds?|supports?|convoys?)(?![\w']))", re.I)
 
 
 @dataclass
@@ -135,10 +153,16 @@ class GameMap:
             base = self._names.get(_norm(m.group(1)))
             if base is not None:
                 direction = {"n": "north", "s": "south", "e": "east", "w": "west"}[m.group(2)[0]]
-                for child in self.children(base):
-                    if f"({direction} coast)" in self.terr[child].name.lower():
-                        return child
+                # Bulgaria's east coast ("Bul EC", on the Black Sea) is its North Coast in webDiplomacy
+                for d in (direction, "north") if direction == "east" else (direction,):
+                    for child in self.children(base):
+                        if f"({d} coast)" in self.terr[child].name.lower():
+                            return child
         return None
+
+    def abbreviation_list(self) -> list[tuple[str, str]]:
+        """The three- and four-letter abbreviations players write for this map, with the territory each stands for."""
+        return sorted((a, self.name(t)) for a, t in self._abbrevs.items() if len(a) <= 4 and a.isalpha())
 
     # ------------------------------------------------------------------ territories in free text
     def mentions(self, text: str) -> list[tuple[int, int, int, bool]]:
@@ -169,23 +193,50 @@ class GameMap:
         if re.search(r"(?:^|[^A-Za-z])(?:A|F|[Aa]rmy|[Ff]leet)\s+$", before):
             return True
         arrow = r"\s*(?:->|=>|-|–|→)\s*"
-        prev = re.search(r"([A-Za-z.]+)" + arrow + "$", before)
+        prev = re.search(r"([A-Za-z.]+(?:\s*[/(]?\s*[nsew]c\)?)?)" + arrow + "$", before)   # "Mos -", "StP(sc) -"
         nxt = re.match(arrow + r"([A-Za-z.]+)", after)
         return bool(prev and self.find(prev.group(1))) or bool(nxt and self.find(nxt.group(1)))
 
     def expand_abbreviations(self, text: str) -> str:
-        """The text with the full name after each territory or country abbreviation: "give me rum (Rumania)"."""
+        """The text with the full name after each abbreviation, for a language model to read: territories
+        ("give me rum (Rumania)"), coasts ("StP(sc) (St. Petersburg (South Coast))"), countries ("AUS (Austria)") and
+        order letters ("mar (Marseilles) s (supports) par (Paris)-bur (Burgundy)")."""
         notes: list[tuple[int, str]] = []
         taken: list[tuple[int, int]] = []
-        for start, end, tid, is_abbr in self.mentions(text):
+        hits = self.mentions(text)
+        starts = {st for st, _, _, _ in hits}
+        ends: set[int] = set()
+        for start, end, tid, is_abbr in hits:
             taken.append((start, end))
-            if not is_abbr:
+            coast = _COAST_AFTER.match(text, end)
+            child = self.find(f"{self.name(tid)} {coast.group(1)} coast") if coast else None
+            if child is not None and not self.terr[tid].is_child and self.terr[child].is_child:
+                taken.append((end, coast.end()))
+                notes.append((coast.end(), self.name(child)))
+                ends.add(coast.end())
+            else:
+                ends.add(end)
+                if not is_abbr:
+                    continue
+                name = self.name(tid)
+                country = self.country_abbrevs.get(text[start:end].lower())
+                if country is not None and not (_PLACE_BEFORE.search(text[:start]) or _PLACE_AFTER.match(text[end:])):
+                    name = f"{self.country_name(country)} or {name}"
+                notes.append((end, name))
+        for mm in _ORDER_WORD.finditer(text):
+            if any(s <= mm.start() < e for s, e in taken) or len(text[:mm.start()].rstrip()) not in ends:
                 continue
-            name = self.name(tid)
-            country = self.country_abbrevs.get(text[start:end].lower())
-            if country is not None:
-                name = f"{self.country_name(country)} or {name}"
-            notes.append((end, name))
+            word = mm.group(1).lower()
+            rest = text[mm.end():]
+            if word == "h":
+                if not re.match(r"\s*(?:$|[,;.!?]|\band\b|\bthen\b)", rest, re.I):
+                    continue
+            else:
+                lead = re.match(r"\s*(?:(?:[AF]|army|fleet)\s+)?", rest, re.I)
+                if mm.end() + lead.end() not in starts:
+                    continue
+            taken.append((mm.start(), mm.end()))
+            notes.append((mm.end(), _ORDER_WORDS[word]))
         for mm in re.finditer(r"(?<![A-Za-z])([A-Za-z]{3})(?![A-Za-z])", text):
             cid = self.country_abbrevs.get(mm.group(1).lower())
             if cid is not None and not any(s <= mm.start() < e for s, e in taken):

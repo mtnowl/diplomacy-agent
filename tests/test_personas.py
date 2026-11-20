@@ -239,3 +239,39 @@ def test_obedient_bots_ignore_betrayals(gmap, game_json, monkeypatch):
         assert (mem.get_trust(ENGLAND) < 0.5) == grudge
         assert bool(mem.active(s.turn, kind="peace", country=ENGLAND)) != grudge
         assert (bot.client.sent == [ENGLAND]) == grudge
+
+
+def test_a_message_the_model_cannot_read_is_read_again_next_poll(gmap, game_json, tmp_path):
+    import pytest
+    from diplobot.llm import LLMError
+    s = make_state(gmap, game_json, "France")
+    s.members[ENGLAND].is_bot = False
+    s.members[GERMANY].is_bot = False
+    mem = GameMemory(game_id=1, country=FRANCE)
+    bot = DiploBot(Config(data_dir=tmp_path, keyword_reader=False),
+                   BotConfig("dipgpt1", "key", persona="obedient", planner="heuristic"), llm=None)
+    bot.client = FakeClient()
+
+    class Flaky:
+        """Reads the first message, then goes down."""
+        calls = 0
+
+        def chat_json(self, messages, **kw):
+            Flaky.calls += 1
+            if Flaky.calls > 1:
+                raise LLMError("connection refused")
+            return {"summary": "peace", "proposals": [{"type": "peace"}]}
+
+        def chat(self, messages, **kw):
+            return "Gladly."
+
+    nego = Negotiator(Flaky(), s, mem, persona="obedient", keyword_reader=False)
+    msgs = [{"id": i, "timeSent": i, "fromCountryID": c, "toCountryID": FRANCE, "message": "Peace between us?"}
+            for i, c in ((1, ENGLAND), (2, GERMANY))]
+    lg = SimpleNamespace(state=s, context={"messages": {"messages": msgs}})
+    with pytest.raises(LLMError):
+        bot._handle_messages(lg, mem, nego, None, "")
+    assert bot.client.sent == [ENGLAND]                  # the first was answered...
+    saved = GameMemory.load(bot.memory_path(1), 1, FRANCE)
+    assert saved.seen_message_ids == [1]                 # ...and remembered; the second waits for the model
+    assert [c["text"] for c in saved.conversation(GERMANY, 6)] == []

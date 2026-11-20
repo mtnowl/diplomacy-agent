@@ -25,7 +25,8 @@ keeps agreements, and remembers who betrayed it.
                  ▼
  press.py: LLM turns incoming messages into structured proposals ──► engine decides (legal? sensible?
            trustworthy?) ──► LLM writes an in-character reply. Also opens conversations and calls out
-           betrayals. Falls back to keyword parsing and template messages if no model is reachable.
+           betrayals. With `keyword_reader = true`, keywords also read messages (and stand in for a missing
+           model); messages fall back to templates if no model is reachable.
                  │
                  ▼
  bot.py: game/sendmessage, game/orders (saved straight away, marked ready after the negotiation window)
@@ -188,6 +189,11 @@ The main knobs:
   an offer: each proposes peace to you once (again only after an agreed peace lapses), and after the first spring a
   bot only starts a conversation to offer peace or an alliance, never just to suggest a demilitarised zone.
 - `[llm]`: model server and model. `enabled = false` or `--no-llm` plays with template messages.
+- `keyword_reader`: `false` (the committed setting) reads players' messages with the language model only; a message it
+  can't read is left unanswered and retried next poll, and no orders are submitted meanwhile. `true` adds pattern
+  reading: written orders ("rum-bud") and goals ("attack Italy") override the model's reading, keywords add deals it
+  missed, and they stand in for a missing model (the only way to read messages with `--no-llm`). Either way, the
+  model's orders for units a message never mentions are ignored.
 - `planner`: how bots choose orders, `"policy"` (the default: the policy network) or `"heuristic"`; a `[[bots]]`
   entry can set its own, e.g. to compare the two. `DIPLOBOT_PLANNER` overrides the default. `run` refuses to start
   if a policy bot has no service to talk to.

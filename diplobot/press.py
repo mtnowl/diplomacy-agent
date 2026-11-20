@@ -70,6 +70,13 @@ class Decision:
 
 
 # ---------------------------------------------------------------------- briefing text
+def turn_label(turn: int | None) -> str:
+    """A game turn number as players say it: 0 is "Spring 1901", 3 is "Autumn 1902"."""
+    if turn is None or turn < 0:
+        return "earlier"
+    return f"{'Spring' if turn % 2 == 0 else 'Autumn'} {1901 + turn // 2}"
+
+
 def board_brief(state: GameState, focus: int | None = None) -> str:
     m = state.map
     lines = [f"It is {state.turn_text} ({state.phase} phase). You are {m.country_name(state.me)}. "
@@ -160,7 +167,10 @@ Reply with a JSON object only, in this form:
  "accepted_kinds": ["peace", "dmz", "alliance"],
  "proposals": [{"type": "<type>", "unit": "<territory>", "action": "<action>", "from": "<territory>", "to": "<territory>", "territories": ["<territory>", ...], "against": "<country>", "exclusive": true or false}]}
 Types:
-- "order": they tell us what one of OUR units should do (check "Your units" on the board). One proposal per unit.
+- "order": they tell us what one of OUR units should do. "unit" is always one of the units listed under "Your units",
+  never the sender's or anyone else's; "hold everything" or "all of them" means every one of our units. One proposal per unit.
+  An order written out for one of our units ("F StP(sc) - Bot" when we have a fleet in St. Petersburg) is a request
+  that we give it, even with no other words around it.
   "unit" = where our unit is. "action" is one of:
     "move": "to" = where it goes
     "hold": it stays where it is
@@ -169,8 +179,10 @@ Types:
     "convoy": "from" = where the convoyed army is, "to" = its destination
   If they don't say which of our units should give a support or convoy, leave "unit" empty.
 - "directive": a general goal for our units rather than an order for one unit. "action" is one of:
-    "attack": go after a power ("against" = the power). "exclusive": true if they say to attack only that power
-    "avoid": leave a power alone ("against" = the power)
+    "attack": go after a power ("against" = the power): "attack Italy", "go after Italy", "target Italy", "hit Italy",
+      "move on Italy", "war on Italy". "exclusive": true only if they want that power and nobody else: "only Italy",
+      "focus on Italy", "concentrate on Italy", "everything against Italy"; otherwise false ("go after Italy")
+    "avoid": leave a power alone ("against" = the power): "leave Germany alone", "don't attack Germany"
     "take": capture places ("territories")
     "defend": hold on to places ("territories")
     "cancel": call off an earlier goal ("against" or "territories" say which; leave both empty for all of them)
@@ -184,9 +196,17 @@ Types:
 - "threat": they threaten us
 - "other": anything else
 Only include fields that apply. Use plain territory names (e.g. "Burgundy", "North Sea", "Spain (North Coast)").
-Players write orders tersely: "A-B", "A - B" and "A to B" all mean the unit in A moves to B, so "swe-fin, nwy-nth" is two
-moves, not demilitarised zones. They also write three-letter abbreviations ("Bur", "rum"); the full name follows each
-one in brackets, e.g. "give me rum (Rumania)" asks for the territory Rumania. Answer with the full names.
+Give orders only for units the message is about. "Don't go to X", "stay out of X" and "keep away from X" are a "dmz"
+for X, not orders: they don't tell any unit to hold.
+Players write orders in standard Diplomacy notation. "A" is an army, "F" a fleet. "A-B", "A - B", "A -> B" and "A to B"
+all mean the unit in A moves to B, so "swe-fin, nwy-nth" is two moves, not demilitarised zones ("via convoy" after a
+move changes nothing). "H" means holds. "S" means supports: a move ("Mar S Par - Bur": the unit in Marseilles supports
+the unit in Paris into Burgundy) or a hold ("Par S Mar": Paris supports Marseilles where it is). "C" means convoys
+("Eng C Pic - Bel": the fleet in the English Channel convoys the army in Picardy to Belgium). A coast follows its
+territory: "StP(sc)", "Spa/nc", "Bul ec". Players write territories as three-letter abbreviations ("Bur", "rum", see the
+list below); in the message, the meaning follows each abbreviation and order letter in brackets, e.g. "give me rum
+(Rumania)" asks for the territory Rumania and "mar (Marseilles) s (supports) par (Paris)-bur (Burgundy)" is a support.
+Answer with the full names.
 Read the new message in the light of the conversation: a short reply such as "all of them" completes what we last asked
 them, and a correction ("I said X, not Y") replaces their earlier request, so return the corrected request.
 needs_reply is false only for short acknowledgements like "ok" or "thanks".
@@ -195,6 +215,15 @@ answer_to_our_proposal says whether the message agrees to what we last proposed 
 accepted_kinds, using the proposal types above), "reject" if they refuse, "none" if they don't answer it."""
 
 EXTRACT_EXAMPLES = [
+    ('We are France.\nYour units: F Mid-Atlantic Ocean, A Gascony, A Burgundy.\n'
+     'Germany\'s units: A Munich, A Kiel.\nEngland\'s units: F English Channel, A Wales.\n'
+     'New message from England: "F MAO (Mid-Atlantic Ocean) C (convoys) A GAS (Gascony) - POR (Portugal), bur (Burgundy) '
+     's (supports) mun (Munich)-ruh (Ruhr). and don\'t go to pic (Picardy)"',
+     '{"summary": "England wants Mid-Atlantic to convoy Gascony to Portugal, Burgundy to support Munich into Ruhr, and '
+     'us to stay out of Picardy.", "needs_reply": true, "answer_to_our_proposal": "none", "proposals": [{"type": '
+     '"order", "unit": "Mid-Atlantic Ocean", "action": "convoy", "from": "Gascony", "to": "Portugal"}, {"type": "order", '
+     '"unit": "Burgundy", "action": "support", "from": "Munich", "to": "Ruhr"}, {"type": "dmz", "territories": '
+     '["Picardy"]}]}'),
     ('We are France.\nYour units: A Paris, A Marseilles, F Brest.\nGermany\'s units: A Ruhr, A Munich, F Kiel.\n'
      'New message from Germany: "Let\'s keep Burgundy empty this year. Also, could you support my army in Ruhr into '
      'Belgium? I won\'t attack you."',
@@ -226,8 +255,11 @@ _LEAVE = re.compile(r"\b(?:(?:move|get|pull|go|clear)\s+out(?:\s+of)?|leave|vaca
 _WITH = re.compile(r"\b(?:with|using|from|by)\b", re.I)
 _NEGATION = re.compile(r"\b(?:don'?t|do not|never|won'?t|not|nor)\b", re.I)
 _OFFER = re.compile(r"\b(?:i|we)(?:'ll| will| can| could| am going to| are going to| shall)\s+support", re.I)
-_DMZ = re.compile(r"\b(?:dmz|demilitari[sz]ed?|stay out of|keep out of|keep .* empty|leave .* empty|"
-                  r"don'?t move (?:in)?to|not move (?:in)?to|won'?t move (?:in)?to)\b", re.I)
+_DMZ = re.compile(r"\b(?:dmz|demilitari[sz]ed?|stay out of|keep out of|stay away from|keep away from|keep .* empty|"
+                  r"leave .* empty|(?:don'?t|do not|not|won'?t|never) (?:move|go|sail|march|come|enter)(?: (?:in)?to)?)\b",
+                  re.I)
+# words that point at our units without naming where they are: "all of them", "the rest hold", "your fleet"
+_COLLECTIVE = re.compile(r"\b(?:all|every\w*|each|rest|others?|them|those|these|units?|arm(?:y|ies)|fleets?)\b", re.I)
 # a sentence ends at . ? ! (but not the dot in "St. Petersburg"); clauses at , ; "and" "then" "also"
 _SPLIT = re.compile(r"[,;\n?!]|(?<![Ss]t)\.(?=\s|$)|\band\b|\bthen\b|\balso\b|\bplus\b", re.I)
 REGIONS = {
@@ -405,8 +437,12 @@ def regex_interpret(state: GameState, text: str) -> list[Proposal]:
 class Negotiator:
     def __init__(self, llm: LLM | None, state: GameState, memory: GameMemory, persona: Persona | str | None = None,
                  rng: random.Random | None = None, plan_seed: int | None = None,
-                 plan_with: Callable[[Relations], Plan] | None = None):
+                 plan_with: Callable[[Relations], Plan] | None = None, keyword_reader: bool = True):
         self.llm = llm
+        # Read messages with keywords as well as the model: written orders ("rum-bud") and goals ("attack Italy")
+        # override the model's reading, keywords add deals it missed and stand in for it when it is down. Off: the
+        # model's reading is the only one, and a message it can't read is an error (LLMError), not a guess.
+        self.keyword_reader = keyword_reader
         self.s = state
         self.mem = memory
         self.persona = persona if isinstance(persona, Persona) else resolve(persona)
@@ -434,6 +470,13 @@ class Negotiator:
         return self.s.map.parent(tid) if tid else None
 
     # ------------------------------------------------------------------ understanding
+    def _extract_system(self) -> str:
+        """The reading instructions, with this map's abbreviations."""
+        abbrevs = self.s.map.abbreviation_list()
+        if not abbrevs:
+            return EXTRACT_SYSTEM
+        return EXTRACT_SYSTEM + "\nAbbreviations: " + ", ".join(f"{a} = {name}" for a, name in abbrevs) + "."
+
     def _extract_prompt(self, sender: int, text: str) -> str:
         """The board, the recent conversation with the sender and their new message, for the model to read."""
         m = self.s.map
@@ -457,8 +500,10 @@ class Negotiator:
         answer = "none"
         accepted_kinds: list[str] = []
         pending = self.mem.pending.get(str(sender))
+        if not self.llm and not self.keyword_reader:
+            raise LLMError("no language model to read the message with, and the keyword reader is off")
         if self.llm:
-            messages = [{"role": "system", "content": EXTRACT_SYSTEM}]
+            messages = [{"role": "system", "content": self._extract_system()}]
             for user, assistant in EXTRACT_EXAMPLES:
                 messages += [{"role": "user", "content": user}, {"role": "assistant", "content": assistant}]
             messages.append({"role": "user", "content": self._extract_prompt(sender, text)})
@@ -487,40 +532,80 @@ class Negotiator:
                         unit=self._resolve_terr(p.get("unit")),
                         action=action if action in allowed else None,
                         # a small model reads "only" into "leave my stuff alone": the words must say it
-                        exclusive=p.get("exclusive") is True and bool(_ONLY.search(text)),
+                        exclusive=p.get("exclusive") is True and (not self.keyword_reader
+                                                                  or bool(_ONLY.search(text))),
                     )))
             except LLMError as exc:
+                if not self.keyword_reader:
+                    raise
                 log.warning("Could not interpret message with the model: %s", exc)
-        # Orders written out in the text are read exactly, and beat the model's reading of them (a small model
-        # turns "swe-fin, nwy-nth" into demilitarised zones). Keywords also cover a missing model, or a model that
-        # summarised the message but returned no proposals.
-        written = parse_orders(self.s, text)
-        if written:
-            dmz_words = bool(_DMZ.search(text))
-            mentioned = {self.s.map.parent(t) for t in _find_terrs(self.s, text)}
-            covered = {p.unit for p in written} | {p.frm for p in written} | mentioned
-            # the model's orders for units the written ones don't mention ("rum-bud, the rest hold") still count
-            props = [p for p in props if (p.type == "order" and p.unit is not None and p.unit not in covered)
-                     or (p.type not in ("order", "support_request", "support_offer")
-                         and (p.type != "dmz" or dmz_words))] + written
-        # goals in plain words ("attack Italy only"): a small model reads these as threats
-        for d in parse_directives(self.s, text):
-            props = [p for p in props if p.type != "threat"]
-            same = next((p for p in props if p.type == "directive" and p.action == d.action
-                         and p.against == d.against and set(p.territories) == set(d.territories)), None)
-            if same:
-                same.exclusive |= d.exclusive
-            else:
-                props.append(d)
-        model_found_nothing = all(p.type in ("other", "question") for p in props)
-        for rp in regex_interpret(self.s, text):
-            if rp.type in ("order", "support_request", "support_offer", "directive"):
-                continue                # already handled above
-            if not any(p.type == rp.type for p in props):
-                if self.llm is None or model_found_nothing or rp.type in ("peace", "alliance", "dmz", "draw"):
-                    props.append(rp)
+        # A model order must be about something the message mentions: a small model turns "don't go to eng" into
+        # "everything holds". Orders are kept for units the message names (or names the region of), refers to as a
+        # group ("all of them", "the rest"), or whose destination it names ("go to Burgundy").
+        m = self.s.map
+        mentioned = {m.parent(t) for t in _find_terrs(self.s, text)}
+        mentioned |= {m.parent(t) for name, members in REGIONS.items() if re.search(rf"\b{name}\b", text, re.I)
+                      for t in (m.find(x) for x in members) if t is not None}
+        keep_out = mentioned if _DMZ.search(text) else set()
+        collective = bool(_COLLECTIVE.search(text))
+
+        def about_this_message(p: Proposal) -> bool:
+            if p.type != "order" or p.unit is None:
+                return True
+            if p.to is not None and p.to in keep_out:
+                return False            # "don't go to eng" read backwards as a move there
+            return collective or bool({p.unit, p.frm, p.to} & mentioned)
+
+        dropped = [p for p in props if not about_this_message(p)]
+        if dropped:
+            log.info("Ignoring the model's orders the message doesn't ask for: %s",
+                     "; ".join(f"{p.action} {m.name(p.unit)}" for p in dropped))
+            props = [p for p in props if about_this_message(p)]
+        written: list[Proposal] = []
+        if self.keyword_reader:
+            # Orders written out in the text are read exactly, and beat the model's reading of them (a small model
+            # turns "swe-fin, nwy-nth" into demilitarised zones). Keywords also cover a missing model, or a model that
+            # summarised the message but returned no proposals.
+            written = parse_orders(self.s, text)
+            if written:
+                dmz_words = bool(_DMZ.search(text))
+                mentioned = {self.s.map.parent(t) for t in _find_terrs(self.s, text)}
+                covered = {p.unit for p in written} | {p.frm for p in written} | mentioned
+                # the model's orders for units the written ones don't mention ("rum-bud, the rest hold") still count
+                props = [p for p in props if (p.type == "order" and p.unit is not None and p.unit not in covered)
+                         or (p.type not in ("order", "support_request", "support_offer")
+                             and (p.type != "dmz" or dmz_words))] + written
+            # goals in plain words ("attack Italy only"): a small model reads these as threats
+            for d in parse_directives(self.s, text):
+                props = [p for p in props if p.type != "threat"]
+                same = next((p for p in props if p.type == "directive" and p.action == d.action
+                             and p.against == d.against and set(p.territories) == set(d.territories)), None)
+                if same:
+                    same.exclusive |= d.exclusive
+                else:
+                    props.append(d)
+            model_found_nothing = all(p.type in ("other", "question") for p in props)
+            for rp in regex_interpret(self.s, text):
+                if rp.type in ("order", "support_request", "support_offer", "directive"):
+                    continue                # already handled above
+                if not any(p.type == rp.type for p in props):
+                    if self.llm is None or model_found_nothing or rp.type in ("peace", "alliance", "dmz", "draw"):
+                        props.append(rp)
         if len(props) > 1:
             props = [p for p in props if p.type != "other"]
+        if self.keyword_reader:
+            answer, accepted_kinds = self._keyword_answer(text, pending, bool(written), answer, accepted_kinds)
+        if not props and answer == "none":
+            props.append(Proposal("other"))
+        for p in props:
+            p.text = text
+        return Interpretation(summary=summary, proposals=props, needs_reply=needs_reply, answer_to_ours=answer,
+                              accepted_kinds=accepted_kinds)
+
+    @staticmethod
+    def _keyword_answer(text: str, pending, written: bool, answer: str,
+                        accepted_kinds: list[str]) -> tuple[str, list[str]]:
+        """Second-guess the model's reading of their answer to our proposal with yes/no words."""
         t = text.lower()
         yes = re.search(r"\b(yes|agreed|agree|deal|sounds good|sure|accept|happy to|of course|ok(ay)?)\b", t)
         no = re.search(r"\b(no|not|decline|refuse|reject|can'?t|won'?t|however|but)\b", t)
@@ -541,12 +626,7 @@ class Negotiator:
                         "alliance": r"alliance|ally|together|against", "dmz": r"dmz|demilitari|empty|keep out"}
             accepted_kinds = [k for k, rx in keywords.items() if re.search(rx, t)
                               and not re.search(r"(no|not|won'?t|refuse|decline)[^.,;]{0,25}(" + rx + ")", t)]
-        if not props and answer == "none":
-            props.append(Proposal("other"))
-        for p in props:
-            p.text = text
-        return Interpretation(summary=summary, proposals=props, needs_reply=needs_reply, answer_to_ours=answer,
-                              accepted_kinds=accepted_kinds)
+        return answer, accepted_kinds
 
     def settle_pending(self, sender: int, interp: Interpretation) -> list[str]:
         """Apply their answer to what we proposed. Returns descriptions of the agreements made."""
@@ -921,12 +1001,19 @@ class Negotiator:
     def _write(self, instruction: str, to: int, fallback: str) -> str:
         if not self.llm:
             return fallback
-        convo = "\n".join(f"{c['from']}: {self.s.map.expand_abbreviations(c['text'])}"
-                          for c in self.mem.conversation(to, 8)) or "(no messages yet)"
+        lines = []
+        for c in self.mem.conversation(to, 8):
+            text = c["text"]
+            if c["from"] == self.me_name:
+                # the orders listed under our earlier replies belong to their turn; left in, the model repeats them
+                text = re.split(r"\n\n(?:Orders|Plan this turn): ", text)[0]
+            lines.append(f"[{turn_label(c.get('turn'))}] {c['from']}: {self.s.map.expand_abbreviations(text)}")
+        convo = "\n".join(lines) or "(no messages yet)"
         prompt = (f"{board_brief(self.s, focus=to)}\n"
                   f"Agreements with {self.s.map.country_name(to)}: {relations_brief(self.s, self.mem, focus=to)}.\n"
-                  f"Conversation so far with {self.s.map.country_name(to)}:\n{convo}\n\n{instruction}\n"
-                  f"Write only the message text.")
+                  f"Conversation so far with {self.s.map.country_name(to)} (each message marked with the turn it was "
+                  f"sent; it is now {self.s.turn_text}, and orders from earlier turns are over):\n{convo}\n\n"
+                  f"{instruction}\nWrite only the message text.")
         try:
             text = self._clean(self.llm.chat([
                 {"role": "system", "content": self._system_prompt()},

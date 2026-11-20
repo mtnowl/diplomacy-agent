@@ -87,6 +87,7 @@ class Config:
     max_replies_per_phase: int = 4         # per correspondent, so a bot doesn't flood a player
     max_openers_per_phase: int = 3         # conversations a bot starts in a movement phase
     planner: str = "policy"                # how bots choose orders: "policy" (the network) or "heuristic"
+    keyword_reader: bool = True            # read messages with keywords too, not only the language model
     keys_file: Path = Path(DEFAULT_KEYS_FILE)
     llm: LLMConfig = field(default_factory=LLMConfig)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
@@ -116,7 +117,7 @@ class Config:
 
         cfg = cls(files=files, keys_file=keys_file)
         for key in ("server_url", "poll_seconds", "negotiation_seconds", "ready_check_seconds",
-                    "max_replies_per_phase", "max_openers_per_phase", "planner"):
+                    "max_replies_per_phase", "max_openers_per_phase", "planner", "keyword_reader"):
             if key in data:
                 setattr(cfg, key, type(getattr(cfg, key))(data[key]))
         if "data_dir" in data:

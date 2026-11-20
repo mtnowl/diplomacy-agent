@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .api import WebDipClient, WebDipError
 from .config import BotConfig, Config
-from .llm import LLM
+from .llm import LLM, LLMError
 from .loader import LoadedGame, clean_text, load_game
 from .memory import GameMemory, offer_keys
 from .orders import Order
@@ -71,6 +71,9 @@ class DiploBot:
     def _play_safely(self, game_id: int) -> None:
         try:
             self.play_game(game_id)
+        except LLMError as exc:
+            self.log.error("Game %s: the language model could not read a message, so it was left unanswered and no "
+                           "orders were submitted (will try again next poll): %s", game_id, exc)
         except PolicyError as exc:
             self.log.error("Game %s: the policy planner failed, so no orders were submitted (will try again next "
                            "poll): %s", game_id, exc)
@@ -110,7 +113,8 @@ class DiploBot:
         plan_seed = hash((game_id, s.me, phase_key))
         nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
                           rng=random.Random(plan_seed), plan_seed=plan_seed,
-                          plan_with=lambda r: self._plan(s, r, plan_seed))
+                          plan_with=lambda r: self._plan(s, r, plan_seed),
+                          keyword_reader=self.cfg.keyword_reader)
         if not nego.persona.holds_grudges and mem.enemies:
             mem.enemies = []        # e.g. memory from before the persona changed: no grudges, old or new
 
@@ -191,20 +195,23 @@ class DiploBot:
             mid = msg.get("id")
             if mid in mem.seen_message_ids:
                 continue
-            mem.mark_seen(mid)
             sender, to = msg.get("fromCountryID"), msg.get("toCountryID")
-            if to != s.me or sender in (0, s.me, None) or sender not in s.members:
-                continue
-            if _is_bot(s, sender):
-                continue            # bots don't negotiate with other bots
             text = clean_text(msg.get("message", ""))
-            if not text:
+            # not for us, or from a bot (bots don't negotiate with other bots), or empty
+            if to != s.me or sender in (0, s.me, None) or sender not in s.members or _is_bot(s, sender) or not text:
+                mem.mark_seen(mid)
                 continue
             name = s.map.country_name(sender)
             repeat = any(c["from"] == name and c["text"] == text for c in mem.conversation(sender, 6))
-            mem.add_message(sender, name, text, s.turn)
             self.log.info("%s <- %s: %s", tag, name, text)
-            interp = nego.interpret(sender, text)
+            try:
+                interp = nego.interpret(sender, text)
+            except LLMError:
+                # keep what the earlier messages did (replies sent, promises made); this one is read again next poll
+                mem.save(self.memory_path(mem.game_id))
+                raise
+            mem.mark_seen(mid)
+            mem.add_message(sender, name, text, s.turn)
             settled = nego.settle_pending(sender, interp)
             decisions = nego.decide(sender, interp, plan)
             if settled or any(d.accepted and d.proposal.type in ("peace", "alliance", "dmz", "support_request",
@@ -361,9 +368,17 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
         llm = LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
         if llm.available():
             log.info("Using language model %s at %s", cfg.llm.model, cfg.llm.base_url)
+        elif not cfg.keyword_reader:
+            log.error("Language model at %s is not reachable; with the keyword reader off, messages go unanswered "
+                      "(and orders unsubmitted) until it is", cfg.llm.base_url)
         else:
             log.warning("Language model at %s is not reachable; messages will use plain templates until it is",
                         cfg.llm.base_url)
+    elif not cfg.keyword_reader:
+        raise SystemExit("With no language model and keyword_reader = false, nothing can read the players' messages: "
+                         "enable [llm] or set keyword_reader = true")
+    log.info("Messages are read by %s", "the language model and keywords" if cfg.keyword_reader and llm
+             else "keywords only" if cfg.keyword_reader else "the language model only")
     policy = None
     policy_bots = [b.name for b in cfg.bots if b.resolved_planner(cfg.planner) == "policy"]
     if policy_bots:

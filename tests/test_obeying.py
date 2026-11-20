@@ -228,3 +228,82 @@ def test_promises_keep_the_players_words(gmap, game_json, tmp_path):
     rel = Relations(promised_orders=[PromisedOrder(RUSSIA, gmap.find("Venice"), "hold", source="hold ven")])
     assert Planner(s, rel, seed=1).plan().broken == [
         'Russia asked for hold by our unit in Venice ("hold ven"): we have no unit there']
+
+
+def test_keep_out_request_is_not_an_order_to_hold_everything(gmap, game_json):
+    """S1901: England wrote "don't go to eng"; the model read it as holds for all three French units, and France
+    agreed to hold Brest, Paris and Marseilles instead of keeping out of the English Channel."""
+    england = COUNTRIES["England"]
+    s = make_state(gmap, game_json, "France", units=[
+        ("France", "Fleet", "Brest"), ("France", "Army", "Paris"), ("France", "Army", "Marseilles"),
+        ("England", "Fleet", "London")])
+    misread = FakeLLM({"summary": "England wants us not to move to the English Channel.", "proposals": [
+        {"type": "order", "unit": "Brest", "action": "hold"},
+        {"type": "order", "unit": "Paris", "action": "hold"},
+        {"type": "order", "unit": "Marseilles", "action": "hold"}]})
+    for llm in (misread, None):
+        d, plans, _ = obey(s, "don't go to eng", llm, sender=england)
+        assert [(x.proposal.type, [gmap.name(t) for t in x.proposal.territories], x.accepted) for x in d] == [
+            ("dmz", ["English Channel"], True)]
+        assert not any("English Channel" in o for p in plans for o in p.values())
+    # orders the message does point at still count
+    llm = FakeLLM({"summary": "", "proposals": [{"type": "order", "unit": "Paris", "action": "move", "to": "Burgundy"},
+                                                {"type": "order", "unit": "Brest", "action": "hold"}]})
+    interp = Negotiator(llm, s, GameMemory(game_id=1, country=s.me), persona="obedient").interpret(
+        england, "go to burgundy")
+    assert described(gmap, interp.proposals) == [("order", "move", "Paris", None, "Burgundy")]
+
+
+def test_with_the_keyword_reader_off_the_model_reading_is_the_only_one(gmap, game_json):
+    import pytest
+    from diplobot.llm import LLMError
+    s = make_state(gmap, game_json, "Russia", units=[("Russia", "Fleet", "Sweden"), ("Russia", "Fleet", "Norway"),
+                                                     ("Russia", "Army", "Moscow")])
+
+    def read(reading, text, llm=None):
+        nego = Negotiator(llm or FakeLLM(reading), s, GameMemory(game_id=1, country=s.me), persona="obedient",
+                          keyword_reader=False)
+        return nego.interpret(COUNTRIES["England"], text)
+
+    # the model's misreading stands: no written orders override it, no keyword deals are added
+    interp = read({"summary": "", "proposals": [{"type": "dmz", "territories": ["Finland", "North Sea"]}]},
+                  "swe-fin, nwy-nth. peace?")
+    assert [(p.type, sorted(gmap.name(t) for t in p.territories)) for p in interp.proposals] == [
+        ("dmz", ["Finland", "North Sea"])]
+    # "only" is the model's call
+    interp = read({"summary": "", "proposals": [{"type": "directive", "action": "attack", "against": "Germany",
+                                                 "exclusive": True}]}, "go after germany")
+    assert interp.proposals[0].exclusive
+    # orders for units the message never mentions are still dropped
+    interp = read({"summary": "", "proposals": [{"type": "order", "unit": "Moscow", "action": "hold"}]},
+                  "don't go to bal")
+    assert [p.type for p in interp.proposals] == ["other"]
+
+    # a model that can't answer is an error, not a guess
+    class Broken(FakeLLM):
+        def chat_json(self, messages, **kw):
+            raise LLMError("connection refused")
+    with pytest.raises(LLMError):
+        read(None, "swe-fin", Broken())
+    with pytest.raises(LLMError):
+        Negotiator(None, s, GameMemory(game_id=1, country=s.me), keyword_reader=False).interpret(
+            COUNTRIES["England"], "swe-fin")
+
+
+def test_the_reply_writer_sees_old_orders_as_past(gmap, game_json):
+    """A1902: asked to "focus on italy", France "confirmed" the holds it had promised in Spring 1901, copied from the
+    orders listed under its old reply."""
+    england = COUNTRIES["England"]
+    s = make_state(gmap, game_json, "France", turn=3, turn_text="Autumn, 1902")
+    mem = GameMemory(game_id=1, country=s.me)
+    mem.add_message(england, "England", "don't go to eng", 0)
+    mem.add_message(england, "France", "Happy to oblige.\n\nOrders: F Brest holds; A Paris holds.", 0)
+    mem.add_message(england, "England", "focus on italy", 3)
+    llm = FakeLLM({"summary": "", "proposals": [{"type": "directive", "action": "attack", "against": "Italy",
+                                                 "exclusive": True}]})
+    nego = Negotiator(llm, s, mem, persona="obedient", keyword_reader=False)
+    nego.compose_reply(england, "focus on italy", nego.decide(england, nego.interpret(england, "focus on italy"), None))
+    prompt = llm.prompts[-1]
+    assert "[Spring 1901] France: Happy to oblige." in prompt and "Brest holds" not in prompt
+    assert "[Autumn 1902] England: focus on italy" in prompt and "it is now Autumn, 1902" in prompt
+    assert "attack Italy and leave everyone else alone" in prompt

@@ -156,6 +156,26 @@ def test_abbreviations_are_spelled_out_for_the_model(gmap):
     assert gmap.country_id("tur") == COUNTRIES["Turkey"]
 
 
+def test_order_notation_is_spelled_out_for_the_model(gmap):
+    x = gmap.expand_abbreviations
+    # supports, convoys and holds
+    assert x("mar s par-bur") == "mar (Marseilles) s (supports) par (Paris)-bur (Burgundy)"
+    assert x("A Par S A Mar") == "A Par (Paris) S (supports) A Mar (Marseilles)"
+    assert x("F ENG C A PIC - BEL") == "F ENG (English Channel) C (convoys) A PIC (Picardy) - BEL (Belgium)"
+    assert x("bre h, par h and mar h") == "bre (Brest) h (holds), par (Paris) h (holds) and mar (Marseilles) h (holds)"
+    # coasts, including Bulgaria's east coast, which webDiplomacy calls its North Coast
+    assert x("F StP(sc) - Bot") == "F StP(sc) (St. Petersburg (South Coast)) - Bot (Gulf of Bothnia)"
+    assert x("F Spa/nc - Mao") == "F Spa/nc (Spain (North Coast)) - Mao (Mid-Atlantic Ocean)"
+    assert x("Bul EC - Con") == "Bul EC (Bulgaria (North Coast)) - Con (Constantinople)"
+    # "eng" is the English Channel where a unit goes, and ambiguous otherwise
+    assert x("don't go to eng") == "don't go to eng (English Channel)"
+    assert x("war with eng") == "war with eng (England or English Channel)"
+    assert x("stay out of the channel") == "stay out of the channel (English Channel)"
+    # letters that aren't order notation stay as they are
+    for text in ("I'll support you", "its a deal", "s'il vous plait", "c'mon, hold on"):
+        assert x(text) == text
+
+
 def test_regex_understands_abbreviations(gmap, game_json):
     s = make_state(gmap, game_json, "Turkey")
     dmz = next(x for x in regex_interpret(s, "stay out of arm and sev please") if x.type == "dmz")
