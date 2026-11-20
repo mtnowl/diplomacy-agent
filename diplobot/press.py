@@ -809,8 +809,10 @@ class Negotiator:
                        "Now write your reply as a natural, friendly message in your own voice: confirm what you "
                        "agree to, and gently explain what you won't do. These decisions are final and complete: "
                        "never say you will do anything that isn't listed above, even if the conversation suggests "
-                       "it, and never name an order other than those listed. Don't copy these notes or start "
-                       "sentences with 'Yes to' or 'No to'.")
+                       "it, and never name an order other than those listed. "
+                       + ("" if self.persona.takes_initiative else
+                          "Don't suggest or propose anything yourself (no pacts, zones, moves or plans): only answer. ")
+                       + "Don't copy these notes or start sentences with 'Yes to' or 'No to'.")
         reply = self._write(instruction, sender, self._template_reply(sender, decisions, settled))
         promised = [o for d in decisions if d.accepted and not d.redundant for o in d.orders]
         if promised and self.llm:

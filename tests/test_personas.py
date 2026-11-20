@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 from conftest import COUNTRIES, make_state
@@ -97,11 +98,13 @@ def test_bots_do_not_negotiate_with_bots(gmap, game_json):
     s = make_state(gmap, game_json, "France")
     s.members[ENGLAND].is_bot = False          # the one human player; everyone else is a bot
     mem = GameMemory(game_id=1, country=FRANCE)
-    bot = _bot()
+    bot = _bot(persona=None)
     nego = Negotiator(None, s, mem, persona=bot.account.resolved_persona())
     bot._send_openers(mem, nego, Relations(), None, "")
     assert bot.client.sent == [ENGLAND]
 
+    bot = _bot()
+    nego = Negotiator(None, s, mem, persona=bot.account.resolved_persona())
     msgs = [{"id": i, "timeSent": i, "fromCountryID": c, "toCountryID": FRANCE,
              "message": "Peace between us? Keep Burgundy empty."} for i, c in enumerate([GERMANY, ENGLAND])]
     lg = SimpleNamespace(state=s, context={"messages": {"messages": msgs}})
@@ -186,3 +189,53 @@ def test_no_dmz_only_openers_after_the_first_spring(gmap, game_json):
     s.turn = 0      # in the first spring the same border is worth proposing
     text, props = nego.compose_opening(GERMANY, mem.relations(0, "0-Diplomacy"), None)
     assert text and "dmz" in [p.type for p in props]
+
+
+def test_obedient_bots_never_start_a_conversation(gmap, game_json, monkeypatch):
+    s = make_state(gmap, game_json, "France")
+    s.members[ENGLAND].is_bot = False
+    bot = _bot()
+    played = []
+    monkeypatch.setattr(bot, "_send_openers", lambda *a: played.append(a) or False)
+    monkeypatch.setattr("diplobot.bot.load_game", lambda client, gid: SimpleNamespace(state=s, context={}))
+    monkeypatch.setattr(bot, "_submit", lambda *a: None)
+    monkeypatch.setattr(bot, "memory_path", lambda gid: Path("/nonexistent/m.json"))
+    monkeypatch.setattr(GameMemory, "save", lambda self, path: None)
+    bot.play_game(1)
+    assert played == [] and bot.client.sent == []
+    # and when they answer, they propose nothing of their own
+    class Recorder:
+        prompts = []
+
+        def chat_json(self, messages, **kw):
+            return {"summary": "", "proposals": [{"type": "peace"}]}
+
+        def chat(self, messages, **kw):
+            self.prompts.append(messages[-1]["content"])
+            return "Of course."
+    for persona, says in (("obedient", True), (None, False)):
+        llm = Recorder()
+        nego = Negotiator(llm, s, GameMemory(game_id=1, country=FRANCE), persona=persona)
+        nego.compose_reply(ENGLAND, "peace?", nego.decide(ENGLAND, nego.interpret(ENGLAND, "peace?"), None))
+        assert ("Don't suggest or propose anything yourself" in llm.prompts[-1]) == says
+
+
+def test_obedient_bots_ignore_betrayals(gmap, game_json, monkeypatch):
+    from diplobot.memory import Agreement
+    s = make_state(gmap, game_json, "France", turn=1, turn_text="Autumn, 1901")
+    s.members[ENGLAND].is_bot = False
+    s.history = [{"phase": "Diplomacy", "turn": 0, "orders": [{"countryID": ENGLAND}]}, {"phase": "Diplomacy"}]
+    monkeypatch.setattr("diplobot.bot.find_betrayals", lambda state, mem: {ENGLAND: ["attacked our unit in Brest"]})
+    lg = SimpleNamespace(state=s)
+    for persona, grudge in (("obedient", False), (None, True)):
+        mem = GameMemory(game_id=1, country=FRANCE)
+        mem.add_agreement(Agreement(kind="peace", country=ENGLAND, made_turn=0, expires_turn=4))
+        mem.add_agreement(Agreement(kind="their_support", country=ENGLAND, made_turn=0, expires_turn=0,
+                                    frm=gmap.find("Paris"), to=gmap.find("Burgundy"), phase="0-Diplomacy"))
+        bot = _bot(persona=persona)
+        nego = Negotiator(None, s, mem, persona=bot.account.resolved_persona())
+        bot._review_last_turn(lg, mem, nego, "", True)
+        assert (ENGLAND in mem.enemies) == grudge
+        assert (mem.get_trust(ENGLAND) < 0.5) == grudge
+        assert bool(mem.active(s.turn, kind="peace", country=ENGLAND)) != grudge
+        assert (bot.client.sent == [ENGLAND]) == grudge

@@ -101,6 +101,8 @@ class DiploBot:
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
         nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
                           rng=random.Random(hash((game_id, s.me, phase_key))))
+        if not nego.persona.holds_grudges and mem.enemies:
+            mem.enemies = []        # e.g. memory from before the persona changed: no grudges, old or new
 
         self._review_last_turn(lg, mem, nego, tag, press_ok)
 
@@ -115,7 +117,7 @@ class DiploBot:
         # Talk: answer what came in, then open conversations of our own
         if press_ok:
             changed = self._handle_messages(lg, mem, nego, plan, tag)
-            if s.phase == "Diplomacy" and mem.openers_sent_phase != phase_key:
+            if s.phase == "Diplomacy" and mem.openers_sent_phase != phase_key and nego.persona.takes_initiative:
                 if changed:
                     rel = mem.relations(s.turn, phase_key)
                 changed |= self._send_openers(mem, nego, rel, plan, tag)
@@ -146,6 +148,8 @@ class DiploBot:
         if not last or last["turn"] <= mem.history_checked_turn:
             return
         mem.history_checked_turn = last["turn"]
+        if not nego.persona.holds_grudges:
+            return                  # broken promises and attacks change nothing: no blame, no lost trust
         key = f"{last['turn']}-Diplomacy"
         for a in [a for a in mem.agreements if a.kind == "their_support" and a.phase == key]:
             kept = any(o.get("countryID") == a.country and o.get("type") == "Support move"
