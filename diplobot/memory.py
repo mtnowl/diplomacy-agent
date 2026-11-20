@@ -12,18 +12,22 @@ from .strategy import PromisedOrder, Relations
 @dataclass
 class Agreement:
     kind: str                     # 'peace', 'alliance', 'dmz', 'support' (we support them), 'their_support',
-    #                               'order' (an order for our unit in frm that they asked for: see action)
+    #                               'order' (an order for our unit in frm that they asked for: see action),
+    #                               'directive' (a standing goal they set us: see action)
     country: int                  # the other party
     made_turn: int
     expires_turn: int             # last turn it applies to
-    territories: list[int] = field(default_factory=list)   # dmz: the zone; 'leave' orders: where not to go
+    territories: list[int] = field(default_factory=list)   # dmz: the zone; 'leave' orders: where not to go;
+    #                                                         take/defend directives: the places
     frm: int | None = None        # supports: the supported unit's territory; orders: our unit's territory
     to: int | None = None         # supports and orders: the target (None for a hold)
     phase: str | None = None      # supports apply to one phase only: its phase key, e.g. '4-Diplomacy'
-    against: int | None = None    # alliances: the common enemy
-    action: str | None = None     # orders: 'move', 'hold', 'leave', 'support' or 'convoy' (None: move if to, else hold)
+    against: int | None = None    # alliances: the common enemy; attack/avoid directives: the power
+    action: str | None = None     # orders: 'move', 'hold', 'leave', 'support' or 'convoy' (None: move if to, else hold);
+    #                               directives: 'attack', 'avoid', 'take' or 'defend'
+    exclusive: bool = False       # attack directives: attack only that power ("attack Italy only")
     helped: int | None = None     # support/convoy orders: the territory of the unit supported or convoyed
-    source: str = ""              # orders: the message they asked in, word for word
+    source: str = ""              # orders and directives: the message they asked in, word for word
 
     def active(self, turn: int, phase_key: str | None = None) -> bool:
         if turn > self.expires_turn or turn < self.made_turn:
@@ -131,7 +135,8 @@ class GameMemory:
         # replace an equivalent older agreement rather than piling up duplicates
         self.agreements = [a for a in self.agreements if not (
             a.kind == ag.kind and a.country == ag.country and a.territories == ag.territories
-            and a.frm == ag.frm and a.to == ag.to and a.phase == ag.phase)]
+            and a.frm == ag.frm and a.to == ag.to and a.phase == ag.phase
+            and (ag.kind != "directive" or (a.action == ag.action and a.against == ag.against)))]
         self.agreements.append(ag)
 
     def active(self, turn: int, phase_key: str | None = None, kind: str | None = None,
@@ -166,4 +171,21 @@ class GameMemory:
                                                          a.to, a.helped, tuple(a.territories), a.source))
             elif a.kind == "their_support" and a.frm is not None and a.to is not None:
                 rel.offered_supports.append((a.country, a.frm, a.to))
+            elif a.kind == "directive":
+                if a.action == "attack" and a.against is not None:
+                    rel.attack.add(a.against)
+                    rel.exclusive |= a.exclusive
+                elif a.action == "avoid" and a.against is not None:
+                    rel.spared.add(a.against)
+                elif a.action == "take":
+                    rel.take.update(a.territories)
+                elif a.action == "defend":
+                    rel.defend.update(a.territories)
+        if rel.attack:
+            # being asked to attack someone outweighs a pact with them, and makes them the target
+            rel.peace -= rel.attack
+            rel.allies -= rel.attack
+            rel.spared -= rel.attack
+            if rel.target not in rel.attack:
+                rel.target = min(rel.attack)
         return rel
