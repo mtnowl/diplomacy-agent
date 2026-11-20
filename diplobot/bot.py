@@ -113,8 +113,7 @@ class DiploBot:
         plan_seed = hash((game_id, s.me, phase_key))
         nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
                           rng=random.Random(plan_seed), plan_seed=plan_seed,
-                          plan_with=lambda r: self._plan(s, r, plan_seed),
-                          keyword_reader=self.cfg.keyword_reader)
+                          plan_with=lambda r: self._plan(s, r, plan_seed))
         if not nego.persona.holds_grudges and mem.enemies:
             mem.enemies = []        # e.g. memory from before the persona changed: no grudges, old or new
 
@@ -271,6 +270,7 @@ class DiploBot:
     def _send_raw(self, s, mem: GameMemory, to: int, text: str, tag: str) -> bool:
         if not text:
             return False
+        text = s.map.abbreviate(text)       # players write "A Par - Bur", and so do we
         try:
             self.client.send_message(s.game_id, s.me, to, text)
         except WebDipError as exc:
@@ -368,17 +368,12 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
         llm = LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
         if llm.available():
             log.info("Using language model %s at %s", cfg.llm.model, cfg.llm.base_url)
-        elif not cfg.keyword_reader:
-            log.error("Language model at %s is not reachable; with the keyword reader off, messages go unanswered "
-                      "(and orders unsubmitted) until it is", cfg.llm.base_url)
         else:
-            log.warning("Language model at %s is not reachable; messages will use plain templates until it is",
-                        cfg.llm.base_url)
-    elif not cfg.keyword_reader:
-        raise SystemExit("With no language model and keyword_reader = false, nothing can read the players' messages: "
-                         "enable [llm] or set keyword_reader = true")
-    log.info("Messages are read by %s", "the language model and keywords" if cfg.keyword_reader and llm
-             else "keywords only" if cfg.keyword_reader else "the language model only")
+            log.error("Language model at %s is not reachable; messages go unanswered (and orders unsubmitted in "
+                      "games with new messages) until it is", cfg.llm.base_url)
+    else:
+        log.warning("No language model: fine for no-press games, but a game where a player writes to a bot stops "
+                    "with an error until [llm] is enabled")
     policy = None
     policy_bots = [b.name for b in cfg.bots if b.resolved_planner(cfg.planner) == "policy"]
     if policy_bots:

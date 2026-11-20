@@ -25,18 +25,15 @@ max_openers_per_phase = 3
 # How bots choose orders: "policy" (the policy network, see [policy]) or "heuristic" (the built-in planner).
 # A [[bots]] entry can set its own planner.
 planner = "policy"
-# How bots read players' messages. true: the language model plus keywords (written orders like "rum-bud" and goals
-# like "attack Italy" are read by pattern and override the model; keywords add deals it missed and stand in for it
-# when it is down). false: the model's reading only, and a message it can't read is retried next poll, unanswered.
-keyword_reader = false
 
 [llm]
 # Any OpenAI-compatible chat completions server running locally:
 #   Ollama     http://localhost:11434/v1   (ollama pull qwen2.5:7b)
 #   llama.cpp  http://localhost:8080/v1    (llama-server -m model.gguf)
 #   LM Studio  http://localhost:1234/v1
-# Set enabled = false (or run with --no-llm) to play with plain template messages. A hosted model's api_key goes
-# in keys.toml under [llm]. compose's ollama-pull downloads the model named here (DIPLOBOT_LLM_MODEL overrides it).
+# The model reads every message; a message it can't read is left unanswered and read again next poll. Set
+# enabled = false (or run with --no-llm) only for no-press games: without a model, bots can't read messages. A
+# hosted model's api_key goes in keys.toml under [llm]. compose's ollama-pull downloads the model named here (DIPLOBOT_LLM_MODEL overrides it).
 enabled = true
 base_url = "http://localhost:11434/v1"
 model = "qwen2.5:7b"

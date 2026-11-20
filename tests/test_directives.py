@@ -4,43 +4,28 @@ from test_obeying import FakeLLM
 
 from diplobot.bot import _taken
 from diplobot.memory import Agreement, GameMemory
-from diplobot.press import Interpretation, Negotiator, Proposal, parse_directives
+from diplobot.press import Interpretation, Negotiator, Proposal
 from diplobot.strategy import Planner
 
 RUSSIA, ITALY, FRANCE, GERMANY, AUSTRIA, TURKEY = (COUNTRIES[c] for c in (
     "Russia", "Italy", "France", "Germany", "Austria", "Turkey"))
 
 
-def read(s, text):
-    return [(p.action, s.map.country_name(p.against) if p.against else None,
-             [s.map.name(t) for t in p.territories], p.exclusive) for p in parse_directives(s, text)]
+def goal(action, against=None, territories=None, exclusive=False, also=False):
+    """A directive as the model returns it."""
+    return {"type": "directive", "action": action, "against": against, "territories": territories or [],
+            "exclusive": exclusive, "also": also}
 
 
-def tell(s, mem, text, llm=None, persona="obedient", sender=RUSSIA):
+def tell(s, mem, text, *read, llm=None, persona="obedient", sender=RUSSIA):
+    """Send the bot a message that the model reads as `read` (directives from goal())."""
+    llm = llm or FakeLLM({"summary": "", "proposals": list(read)})
     nego = Negotiator(llm, s, mem, persona=persona, plan_seed=7)
     return nego, nego.decide(sender, nego.interpret(sender, text), None)
 
 
-def test_plain_words_are_read_as_goals(gmap, game_json):
-    s = make_state(gmap, game_json, "Austria")
-    assert read(s, "attack italy only") == [("attack", "Italy", [], True)]
-    assert read(s, "Move against France") == [("attack", "France", [], False)]
-    assert read(s, "go after the turks? no: go after tur, nobody else") == [("attack", "Turkey", [], True)]
-    assert read(s, "don't attack germany") == [("avoid", "Germany", [], False)]
-    assert read(s, "leave Turkey alone") == [("avoid", "Turkey", [], False)]
-    assert read(s, "stop attacking italy") == [("cancel", "Italy", [], False)]
-    assert read(s, "take ven and defend tri") == [("take", None, ["Venice"], False),
-                                                ("defend", None, ["Trieste"], False)]
-    assert read(s, "forget that") == [("cancel", None, [], False)]
-    assert read(s, "attack italy, germany or turkey") == [("attack", c, [], False)
-                                                          for c in ("Italy", "Germany", "Turkey")]
-    for text in ("thanks!", "attack from bud", "I will attack Italy", "we're fine; I'll go after Germany myself",
-                 "leave Bohemia", "don't take ven"):
-        assert read(s, text) == [], text
-
-
 def test_attack_italy_only(gmap, game_json):
-    """S1904, Austria: "attack italy only" was read as a threat and changed nothing."""
+    """S1904, Austria: "attack italy only" goes after Italy and nobody else."""
     s = make_state(gmap, game_json, "Austria", turn=6, turn_text="Spring, 1904", units=[
         ("Austria", "Army", "Trieste"), ("Austria", "Army", "Vienna"), ("Austria", "Army", "Budapest"),
         ("Italy", "Army", "Venice"), ("Italy", "Army", "Serbia"),
@@ -49,8 +34,7 @@ def test_attack_italy_only(gmap, game_json):
                 "Serbia": "Italy", "Rumania": "Russia", "Warsaw": "Russia", "Munich": "Germany",
                 "Greece": "Turkey", "Bulgaria": "Turkey"})
     mem = GameMemory(game_id=1, country=s.me)
-    misread = FakeLLM({"summary": "Russia wants us to attack Italy.", "proposals": [{"type": "threat"}]})
-    _, d = tell(s, mem, "attack italy only", misread)
+    _, d = tell(s, mem, "attack italy only", goal("attack", "Italy", exclusive=True))
     assert [(x.proposal.type, x.accepted) for x in d] == [("directive", True)]
     rel = mem.relations(s.turn, "6-Diplomacy")
     assert rel.attack == {ITALY} and rel.exclusive and rel.target == ITALY
@@ -66,12 +50,10 @@ def test_attack_italy_only(gmap, game_json):
 def test_obedient_bots_attack_players_unless_told_not_to(gmap, game_json):
     s = make_state(gmap, game_json, "Austria")
     mem = GameMemory(game_id=1, country=s.me)
-    tell(s, mem, "attack italy")
+    tell(s, mem, "attack italy", goal("attack", "Italy"))
     rel = mem.relations(s.turn, "0-Diplomacy")
     assert not rel.spare(RUSSIA) and not rel.exclusive      # giving orders doesn't buy the player immunity
-    tell(s, mem, "and leave me alone")                         # "me" isn't a power: nothing changes
-    assert not mem.relations(s.turn, "0-Diplomacy").spare(RUSSIA)
-    tell(s, mem, "don't attack russia")
+    tell(s, mem, "don't attack russia", goal("avoid", "Russia"))
     assert mem.relations(s.turn, "0-Diplomacy").spare(RUSSIA)
 
 
@@ -79,19 +61,19 @@ def test_later_goals_replace_earlier_ones(gmap, game_json):
     s = make_state(gmap, game_json, "Austria")
     mem = GameMemory(game_id=1, country=s.me)
     mem.add_agreement(Agreement(kind="peace", country=ITALY, made_turn=0, expires_turn=4))
-    tell(s, mem, "attack italy and germany")
+    tell(s, mem, "attack italy and germany", goal("attack", "Italy"), goal("attack", "Germany"))
     assert mem.relations(0, "0-Diplomacy").attack == {ITALY, GERMANY}
     assert not mem.active(0, kind="peace", country=ITALY)        # the latest word beats the old pact
-    tell(s, mem, "attack turkey")
+    tell(s, mem, "attack turkey", goal("attack", "Turkey"))
     assert mem.relations(0, "0-Diplomacy").attack == {TURKEY}
-    tell(s, mem, "attack italy too")
+    tell(s, mem, "attack italy too", goal("attack", "Italy", also=True))
     assert mem.relations(0, "0-Diplomacy").attack == {TURKEY, ITALY}
-    _, d = tell(s, mem, "stop attacking italy")
+    _, d = tell(s, mem, "stop attacking italy", goal("cancel", "Italy"))
     assert d[0].accepted and mem.relations(0, "0-Diplomacy").attack == {TURKEY}
-    tell(s, mem, "take ven")
-    _, d = tell(s, mem, "forget that")
+    tell(s, mem, "take ven", goal("take", territories=["Venice"]))
+    _, d = tell(s, mem, "forget that", goal("cancel"))
     assert d[0].accepted and not mem.active(0, kind="directive")
-    _, d = tell(s, mem, "forget that")
+    _, d = tell(s, mem, "forget that", goal("cancel"))
     assert not d[0].accepted
 
 
@@ -101,7 +83,8 @@ def test_take_and_defend(gmap, game_json):
         ("Germany", "Army", "Ruhr"), ("Germany", "Army", "Kiel")],
         owners={"Munich": "France", "Paris": "France", "Kiel": "Germany", "Belgium": "Germany"})
     mem = GameMemory(game_id=1, country=s.me)
-    tell(s, mem, "take bel and defend munich")
+    tell(s, mem, "take bel and defend munich", goal("take", territories=["Belgium"]),
+         goal("defend", territories=["Munich"]))
     rel = mem.relations(0, "0-Diplomacy")
     assert rel.take == {gmap.find("Belgium")} and rel.defend == {gmap.find("Munich")}
     for seed in range(12):
@@ -118,9 +101,9 @@ def test_reply_shows_what_the_goal_means_this_turn(gmap, game_json):
     s = make_state(gmap, game_json, "Austria", units=[
         ("Austria", "Army", "Trieste"), ("Austria", "Army", "Vienna"), ("Italy", "Army", "Venice")],
         owners={"Venice": "Italy", "Trieste": "Austria", "Vienna": "Austria"})
-    llm = FakeLLM(reply="Right away!")
+    llm = FakeLLM({"summary": "", "proposals": [goal("attack", "Italy", exclusive=True)]}, reply="Right away!")
     mem = GameMemory(game_id=1, country=s.me)
-    nego, d = tell(s, mem, "attack italy only", llm)
+    nego, d = tell(s, mem, "attack italy only", llm=llm)
     reply = nego.compose_reply(RUSSIA, "attack italy only", d)
     planned = [o.describe(s) for o in Planner(s, mem.relations(0, "0-Diplomacy"), seed=7).plan().orders]
     assert reply.endswith("Plan this turn: " + "; ".join(planned) + ".")
@@ -138,24 +121,11 @@ def test_standard_bots_weigh_goals_as_alliances(gmap, game_json):
     assert not d[1].accepted and not mem.active(0, kind="directive")
 
 
-def test_the_model_cannot_invent_only(gmap, game_json):
-    s = make_state(gmap, game_json, "Austria")
-    mem = GameMemory(game_id=1, country=s.me)
-    overread = FakeLLM({"summary": "", "proposals": [
-        {"type": "directive", "action": "attack", "against": "Italy", "exclusive": True},
-        {"type": "directive", "action": "avoid", "against": "Russia"}]})
-    tell(s, mem, "could you go after the Italians? leave my stuff alone", overread)
-    rel = mem.relations(0, "0-Diplomacy")
-    assert rel.attack == {ITALY} and not rel.exclusive and rel.spared == {RUSSIA}
-
-
 def test_calling_off_comes_first(gmap, game_json):
     s = make_state(gmap, game_json, "Austria")
     mem = GameMemory(game_id=1, country=s.me)
-    tell(s, mem, "attack italy")
-    reading = FakeLLM({"summary": "", "proposals": [
-        {"type": "directive", "action": "attack", "against": "Turkey"},
-        {"type": "directive", "action": "cancel", "against": "Italy"}]})
-    _, d = tell(s, mem, "ok change of plan, never mind Italy, hit Turkey instead", reading)
+    tell(s, mem, "attack italy", goal("attack", "Italy"))
+    _, d = tell(s, mem, "ok change of plan, never mind Italy, hit Turkey instead", goal("attack", "Turkey"),
+                goal("cancel", "Italy"))
     assert [(x.proposal.action, x.accepted) for x in d] == [("cancel", True), ("attack", True)]
     assert mem.relations(0, "0-Diplomacy").attack == {TURKEY}

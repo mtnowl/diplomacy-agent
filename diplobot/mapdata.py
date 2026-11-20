@@ -37,7 +37,8 @@ CLASSIC_ABBREVIATIONS = {
     "lpl": "Liverpool", "liv": "Livonia", "lvo": "Livonia", "tyl": "Tyrolia", "nat": "North Atlantic Ocean",
     "eme": "Eastern Mediterranean", "romania": "Rumania", "sebastopol": "Sevastopol", "skag": "Skagerrack",
     "st pete": "St. Petersburg", "channel": "English Channel", "the channel": "English Channel",
-    "mid-atlantic": "Mid-Atlantic Ocean", "north atlantic": "North Atlantic Ocean", "western med": "Western Mediterranean",
+    "mid-atlantic": "Mid-Atlantic Ocean", "north atlantic": "North Atlantic Ocean",
+    "western med": "Western Mediterranean",
     "west med": "Western Mediterranean", "eastern med": "Eastern Mediterranean", "east med": "Eastern Mediterranean",
     "gulf of lyon": "Gulf of Lyons", "lyon": "Gulf of Lyons", "adriatic": "Adriatic Sea", "aegean": "Aegean Sea",
     "ionian": "Ionian Sea", "baltic": "Baltic Sea", "barents": "Barents Sea", "tyrrhenian": "Tyrrhenian Sea",
@@ -103,12 +104,15 @@ class GameMap:
         for t in self.terr.values():
             self._names[_norm(t.name)] = t.id
         self._abbrevs: dict[str, int] = {}          # lower-case abbreviation or alias as written -> territory
+        self._short: dict[int, str] = {}            # territory -> the abbreviation we write (the first listed)
         if self.variant_name == "Classic":
             for abbr, full in CLASSIC_ABBREVIATIONS.items():
                 tid = self._names.get(_norm(full))
                 if tid is not None and _norm(abbr) not in self._names:
                     self._names[_norm(abbr)] = tid
                     self._abbrevs[abbr] = tid
+                    if len(abbr) == 3 and abbr.isalpha():
+                        self._short.setdefault(tid, abbr)
         # "Eng", "Fra", "Tur": the first three letters of a country's name, when no other country shares them
         prefixes = [_norm(n)[:3] for n in self.countries.values()]
         self.country_abbrevs: dict[str, int] = {_norm(n)[:3]: cid for cid, n in self.countries.items()
@@ -159,6 +163,35 @@ class GameMap:
                         if f"({d} coast)" in self.terr[child].name.lower():
                             return child
         return None
+
+    def abbreviation(self, tid: int) -> str:
+        """How we write a territory: "Par", seas in capitals ("MAO", "ENG": not England), coasts "StP/sc", "Bul/ec".
+        The full name on maps without standard abbreviations."""
+        t, parent = self.terr[tid], self.terr[self.parent(tid)]
+        short = self._short.get(parent.id)
+        if short is None:
+            return t.name
+        short = "StP" if short == "stp" else short.upper() if parent.type == "Sea" else short.capitalize()
+        coast = re.search(r"\((north|south|east|west) coast\)", t.name.lower()) if t.is_child else None
+        if coast:
+            # Bulgaria's North Coast in webDiplomacy is the east coast players write as "Bul/ec"
+            letter = "e" if short == "Bul" and coast.group(1) == "north" else coast.group(1)[0]
+            short += f"/{letter}c"
+        return short
+
+    def abbreviate(self, text: str) -> str:
+        """The text with every territory written as its abbreviation ("A Paris -> Picardy" becomes "A Par -> Pic");
+        what is already abbreviated stays as written."""
+        out, last = [], 0
+        for start, end, tid, is_abbr in self.mentions(text):
+            if is_abbr and end - start <= 4:
+                continue
+            before = text[last:start]
+            if not is_abbr or "channel" in text[start:end].lower():
+                before = re.sub(r"\b[Tt]he\s+$", "", before)     # "the North Sea" -> "NTH", as players write it
+            out += [before, self.abbreviation(tid)]
+            last = end
+        return "".join(out) + text[last:]
 
     def abbreviation_list(self) -> list[tuple[str, str]]:
         """The three- and four-letter abbreviations players write for this map, with the territory each stands for."""

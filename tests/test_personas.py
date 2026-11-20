@@ -2,12 +2,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from conftest import COUNTRIES, make_state
+from test_obeying import said
 
 from diplobot.bot import DiploBot
 from diplobot.config import BotConfig, Config
 from diplobot.memory import GameMemory
 from diplobot.personas import resolve
-from diplobot.press import Interpretation, Negotiator, Proposal, regex_interpret
+from diplobot.press import Interpretation, Negotiator, Proposal
 from diplobot.strategy import Planner, Relations
 
 FRANCE, GERMANY, ENGLAND, ITALY = (COUNTRIES[c] for c in ("France", "Germany", "England", "Italy"))
@@ -50,13 +51,11 @@ def test_obedient_still_refuses_the_impossible(gmap, game_json):
     assert not any(x.accepted for x in d)
 
 
-def test_move_request_is_parsed_promised_and_planned(gmap, game_json):
+def test_orders_are_promised_and_planned(gmap, game_json):
     s = make_state(gmap, game_json, "France", units=[
         ("France", "Army", "Paris"), ("France", "Army", "Marseilles"), ("France", "Fleet", "Brest")])
-    props = regex_interpret(s, "Please move your army in Paris to Picardy, and hold Marseilles.")
-    assert [(p.type, p.action, gmap.name(p.unit), p.to and gmap.name(p.to)) for p in props] == \
-        [("order", "move", "Paris", "Picardy"), ("order", "hold", "Marseilles", None)]
-    assert regex_interpret(s, "I will move Munich to Burgundy") == []     # not one of our units
+    props = [Proposal("order", unit=gmap.find("Paris"), action="move", to=gmap.find("Picardy")),
+             Proposal("order", unit=gmap.find("Marseilles"), action="hold")]
 
     std = Negotiator(None, s, GameMemory(game_id=1, country=FRANCE)).decide(ENGLAND, Interpretation("", props), None)
     assert not any(d.accepted for d in std)
@@ -104,7 +103,8 @@ def test_bots_do_not_negotiate_with_bots(gmap, game_json):
     assert bot.client.sent == [ENGLAND]
 
     bot = _bot()
-    nego = Negotiator(None, s, mem, persona=bot.account.resolved_persona())
+    nego = Negotiator(said({"type": "peace"}, {"type": "dmz", "territories": ["Burgundy"]}), s, mem,
+                      persona=bot.account.resolved_persona())
     msgs = [{"id": i, "timeSent": i, "fromCountryID": c, "toCountryID": FRANCE,
              "message": "Peace between us? Keep Burgundy empty."} for i, c in enumerate([GERMANY, ENGLAND])]
     lg = SimpleNamespace(state=s, context={"messages": {"messages": msgs}})
@@ -248,7 +248,7 @@ def test_a_message_the_model_cannot_read_is_read_again_next_poll(gmap, game_json
     s.members[ENGLAND].is_bot = False
     s.members[GERMANY].is_bot = False
     mem = GameMemory(game_id=1, country=FRANCE)
-    bot = DiploBot(Config(data_dir=tmp_path, keyword_reader=False),
+    bot = DiploBot(Config(data_dir=tmp_path),
                    BotConfig("dipgpt1", "key", persona="obedient", planner="heuristic"), llm=None)
     bot.client = FakeClient()
 
@@ -265,7 +265,7 @@ def test_a_message_the_model_cannot_read_is_read_again_next_poll(gmap, game_json
         def chat(self, messages, **kw):
             return "Gladly."
 
-    nego = Negotiator(Flaky(), s, mem, persona="obedient", keyword_reader=False)
+    nego = Negotiator(Flaky(), s, mem, persona="obedient")
     msgs = [{"id": i, "timeSent": i, "fromCountryID": c, "toCountryID": FRANCE, "message": "Peace between us?"}
             for i, c in ((1, ENGLAND), (2, GERMANY))]
     lg = SimpleNamespace(state=s, context={"messages": {"messages": msgs}})

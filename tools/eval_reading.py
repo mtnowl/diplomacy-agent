@@ -1,11 +1,11 @@
 """How well the language model reads terse Diplomacy messages: abbreviations and order notation.
 
-Runs each message through the bot's reader (model only, no keyword reader) against the configured model and scores
-it against the expected reading. Run it where the model is reachable, e.g. in the bots container:
+Runs each message through the bot's reader against the configured model and scores it against the expected
+reading. Run it where the model is reachable, e.g. in the bots container:
 
     docker compose exec -T bots python tools/eval_reading.py [--runs 3] [--only SUBSTRING] [-v]
 
-Only orders, support requests, keep-out (dmz) proposals and standing goals are scored; peace, questions and the like
+Only orders (supports included), keep-out (dmz) proposals and standing goals are scored; peace, questions and the like
 are ignored.
 """
 from __future__ import annotations
@@ -43,7 +43,7 @@ ITALY_MID = [("Italy", "Fleet", "Ionian Sea"), ("Italy", "Army", "Apulia"), ("It
              ("Turkey", "Fleet", "Aegean Sea"), ("Turkey", "Army", "Bulgaria")]
 
 # (we are, sender, board, message, expected readings[, readings that may also appear])
-# a reading: ("order", unit, action, from, to) | ("support_request", from, to) | ("dmz", territory, ...) |
+# a reading: ("order", unit, action, from, to) | ("dmz", territory, ...) |
 #            ("directive", action, power, exclusive, territory, ...)
 CASES = [
     ("France", "England", START, "don't go to eng", [("dmz", "English Channel")]),
@@ -61,7 +61,7 @@ CASES = [
     ("France", "England", START, "mar s par-bur", [("order", "Marseilles", "support", "Paris", "Burgundy")]),
     ("France", "England", START, "A Par S A Mar", [("order", "Paris", "support", "Marseilles", None)]),
     ("France", "Germany", START, "mar s mun-bur", [("order", "Marseilles", "support", "Munich", "Burgundy")]),
-    ("France", "Germany", START, "pls support mun-bur", [("support_request", "Munich", "Burgundy")]),
+    ("France", "Germany", START, "pls support mun-bur", [("order", None, "support", "Munich", "Burgundy")]),
     ("France", "England", START, "hold everything", [
         ("order", "Brest", "hold", None, None), ("order", "Paris", "hold", None, None),
         ("order", "Marseilles", "hold", None, None)]),
@@ -86,6 +86,16 @@ CASES = [
         ("order", "Tyrrhenian Sea", "move", None, "Western Mediterranean"), ("order", "Venice", "hold", None, None),
         ("order", "Ionian Sea", "support", "Aegean Sea", "Greece")]),
     ("Italy", "Austria", ITALY_MID, "don't move to tyr or tri", [("dmz", "Trieste", "Tyrolia")]),
+    # territories written out in full
+    ("France", "England", START, "Please move your army in Paris to Picardy, and hold Marseilles.", [
+        ("order", "Paris", "move", None, "Picardy"), ("order", "Marseilles", "hold", None, None)]),
+    ("France", "Germany", START, "Could Marseilles support my army in Munich into Burgundy?", [
+        ("order", "Marseilles", "support", "Munich", "Burgundy")]),
+    ("France", "England", START, "Please keep out of the English Channel this year.", [("dmz", "English Channel")]),
+    ("France", "England", FRANCE_MID, "Have your fleet in the English Channel convoy the army in Picardy to London.",
+     [("order", "English Channel", "convoy", "Picardy", "London")], [("order", "Picardy", "move", None, "London")]),
+    ("Russia", "England", RUSSIA_START, "Move the fleet in St. Petersburg to the Gulf of Bothnia.", [
+        ("order", "St. Petersburg", "move", None, "Gulf of Bothnia")]),
     # standing goals
     ("France", "England", FRANCE_MID, "focus on italy", [("directive", "attack", "Italy", True)]),
     ("France", "England", FRANCE_MID, "concentrate on germany", [("directive", "attack", "Germany", True)]),
@@ -120,8 +130,8 @@ def readings(gmap, interp) -> set:
     for p in interp.proposals:
         if p.type == "order":
             out.add(("order", n(p.unit), p.action, n(p.frm), n(p.to)))
-        elif p.type == "support_request":
-            out.add(("support_request", n(p.frm), n(p.to)))
+        elif p.type == "support_request":     # the same as a support order that names none of our units
+            out.add(("order", None, "support", n(p.frm), n(p.to)))
         elif p.type == "dmz":
             out.add(("dmz", *sorted(n(t) for t in p.territories)))
         elif p.type == "directive":
@@ -152,7 +162,7 @@ def main() -> None:
         got_right, wrong = 0, []
         for _ in range(args.runs):
             raw = Recording(llm)
-            nego = Negotiator(raw, s, GameMemory(game_id=1, country=s.me), persona="obedient", keyword_reader=False)
+            nego = Negotiator(raw, s, GameMemory(game_id=1, country=s.me), persona="obedient")
             try:
                 got = readings(gmap, nego.interpret(COUNTRIES[sender], text))
             except LLMError as exc:

@@ -167,7 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("run", help="play: poll the server and act for every configured bot account")
     p.add_argument("-c", "--config", action="append", help=CONFIG_HELP)
     p.add_argument("--once", action="store_true", help="one pass over all games, then exit")
-    p.add_argument("--no-llm", action="store_true", help="don't use a language model (template messages)")
+    p.add_argument("--no-llm", action="store_true",
+                   help="no language model: for no-press games (bots can't read messages)")
     p.add_argument("--game", type=int, action="append", help="only play this game ID (repeatable)")
     p.set_defaults(func=cmd_run)
 
