@@ -17,12 +17,14 @@
 #   ollama      the language model server; ollama-pull downloads the model on the first run (a few GB)
 #   policy      the policy network that chooses the bots' orders (Meta's no-press Diplodocus model, on CPU); the
 #               first build takes several minutes
-#   bots        creates the dipgpt* bot accounts, writes config.toml and plays every game they're in
+#   bots        creates the accounts of the bots in diplobot.toml, writes their API keys to keys.toml and plays
+#               every game they're in
 #   queue       keeps full press available on "Create a new game against bots" for every account
 #   ready       prints the URL and your log-on, then exits
 #
 # Settings, from the environment or .env: PLAYER_NAME / PLAYER_PASSWORD (player / diplomacy),
-# DIPLOBOT_LLM_MODEL (qwen2.5:7b; qwen2.5:3b is about twice as fast on a CPU), BOTS (6), WEBDIP_DIR.
+# DIPLOBOT_LLM_MODEL (overrides diplobot.toml's [llm] model; qwen2.5:3b is about twice as fast on a CPU as the
+# 7B), WEBDIP_DIR. Everything about the bots themselves is in diplobot.toml.
 name: webdiplomacy
 
 include:
@@ -70,11 +72,15 @@ services:
     image: "ollama/ollama"
     environment:
       OLLAMA_HOST: "http://ollama:11434"
-      MODEL: "${DIPLOBOT_LLM_MODEL:-qwen2.5:7b}"
+      MODEL: "${DIPLOBOT_LLM_MODEL:-}"
+    volumes:
+      - "./diplobot.toml:/diplobot.toml:ro"
     entrypoint:
       - sh
       - -c
       - |
+        # the model diplobot.toml's [llm] section names, unless DIPLOBOT_LLM_MODEL says otherwise
+        [ -n "$$MODEL" ] || MODEL=$$(grep -m1 '^model *=' /diplobot.toml | cut -d'"' -f2)
         until ollama list >/dev/null 2>&1; do sleep 1; done
         if ollama list | awk 'NR > 1 {print $$1}' | grep -qx "$$MODEL"; then echo "Model $$MODEL is here"; exit 0; fi
         echo "Downloading $$MODEL (first run only)"
@@ -103,13 +109,13 @@ services:
       DIPLOBOT_SERVER_URL: "http://webserver"
       DIPLOBOT_LLM_URL: "http://ollama:11434/v1"
       DIPLOBOT_POLICY_URL: "http://policy:8765"
+      DIPLOBOT_LLM_MODEL: "${DIPLOBOT_LLM_MODEL:-}"
     command:
       - sh
       - -c
       - >
-        python -m diplobot local setup --db-host mariadb --bots "${BOTS:-6}"
-        --model "${DIPLOBOT_LLM_MODEL:-qwen2.5:7b}" | head -1 &&
-        exec python -m diplobot run -c config.toml
+        python -m diplobot local setup --db-host mariadb &&
+        exec python -m diplobot run
     depends_on:
       init: {condition: service_completed_successfully}
       ollama-pull: {condition: service_completed_successfully}

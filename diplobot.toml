@@ -1,4 +1,11 @@
-# diplobot configuration. Copy to config.toml, or let `python -m diplobot local setup` write it for you.
+# diplobot's settings. Committed: no secrets in here. API keys live in keys.toml (not committed), which
+# `python -m diplobot local setup` writes for a local stack; for another server, put them there yourself:
+#
+#   [keys]
+#   dipgpt1 = "the account's API key"
+#
+# Personal changes go in diplobot.local.toml (not committed), which is read after this file; variations kept in
+# the repository are in configs/ (run with `-c diplobot.toml -c configs/NAME.toml`).
 
 # The webDiplomacy site (the docker dev stack serves on port 43000)
 server_url = "http://localhost:43000"
@@ -24,11 +31,11 @@ planner = "policy"
 #   Ollama     http://localhost:11434/v1   (ollama pull qwen2.5:7b)
 #   llama.cpp  http://localhost:8080/v1    (llama-server -m model.gguf)
 #   LM Studio  http://localhost:1234/v1
-# Set enabled = false (or run with --no-llm) to play with plain template messages.
+# Set enabled = false (or run with --no-llm) to play with plain template messages. A hosted model's api_key goes
+# in keys.toml under [llm]. compose's ollama-pull downloads the model named here (DIPLOBOT_LLM_MODEL overrides it).
 enabled = true
 base_url = "http://localhost:11434/v1"
 model = "qwen2.5:7b"
-api_key = ""
 temperature = 0.7
 timeout = 180
 
@@ -40,16 +47,40 @@ samples = 8          # order sets the network draws per decision; the most likel
 temperature = 0.5
 timeout = 10
 
-# One [[bots]] entry per webDiplomacy account the bot plays. The API key goes in wD_ApiKeys.
-# persona: a preset name ("obedient": agrees to anything a human player asks, as far as the rules allow), or a
-# sentence describing the bot's voice, which negotiates the standard way. `voice` overrides a preset's voice.
+# One [[bots]] entry per webDiplomacy account the bot plays; its API key comes from keys.toml.
+# persona: a preset name ("obedient": does whatever a human player asks, as far as the rules allow), or a sentence
+# describing the bot's voice, which negotiates the standard way. `voice` overrides a preset's voice.
 # planner = "heuristic" (or "policy") overrides the top-level planner for one bot.
+# botgamecreate.php ("Create a new game against bots") seats bot accounts named dipgpt*, so list every one of them.
+
 [[bots]]
 name = "dipgpt1"
-api_key = "REPLACE_ME"
-persona = "a warm, plain-spoken diplomat who values long-term partnerships and keeps their word"
+persona = "obedient"
 
 [[bots]]
 name = "dipgpt2"
-api_key = "REPLACE_ME"
 persona = "obedient"
+
+[[bots]]
+name = "dipgpt3"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt4"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt5"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt6"
+persona = "obedient"
+
+[[bots]]
+name = "dipgpt7"
+persona = "obedient"
+
+# A non-bot account for talking to the bots from the command line (`diplobot say`); `local setup` creates it
+[tester]
+name = "tester1"

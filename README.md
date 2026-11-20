@@ -92,8 +92,8 @@ docker compose up
 ```
 
 That starts webDiplomacy (its own `docker-compose.yml`, included as it is), builds its game board, starts Ollama and
-downloads the model, creates the `dipgpt*` bot accounts and an account for you, writes `config.toml`, starts the bots
-and finally prints:
+downloads the model, creates the accounts of the bots configured in `diplobot.toml` (and one for you), writes their API
+keys to `keys.toml`, starts the bots and finally prints:
 
 ```
   webDiplomacy is up:  http://localhost:43000
@@ -113,9 +113,10 @@ language model); after that it's up in seconds. `docker compose up -d` runs it i
 **Stop it with `docker compose stop`, not `down`.** webDiplomacy's database lives inside its container, so removing
 the containers throws away every game and account.
 
-Settings, in `.env` or the environment: `PLAYER_NAME` / `PLAYER_PASSWORD`, `DIPLOBOT_LLM_MODEL` (`qwen2.5:7b`;
-`qwen2.5:3b` is about twice as fast on a CPU), `BOTS`, `WEBDIP_DIR`. What each service does is described at the top
-of `compose.yml`. The bots play every active game their accounts are in, so old games they're still in share the
+The bots are configured in `diplobot.toml` (see [Configuration](#configuration)). The stack itself takes a few
+settings from `.env` or the environment: `PLAYER_NAME` / `PLAYER_PASSWORD`, `WEBDIP_DIR`, and `DIPLOBOT_LLM_MODEL` to
+try another model without editing `diplobot.toml` (`qwen2.5:3b` is about twice as fast on a CPU as the 7B). What each
+service does is described at the top of `compose.yml`. The bots play every active game their accounts are in, so old games they're still in share the
 model's time with yours.
 
 Why the extra services: a fresh install refuses to process games until an admin clicks "Continue processing now",
@@ -128,22 +129,25 @@ to users holding a place in the bot game queue. `init` (`tools/wd_init.php`) and
 cd ../webDiplomacy && docker compose --profile core up -d     # wait for READY in gamemaster-entrypoint.txt
 cd -
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m diplobot local setup --bots 6            # bot accounts + API keys -> config.toml
+.venv/bin/python -m diplobot local setup                    # diplobot.toml's bots get accounts; keys -> keys.toml
 docker compose up -d policy                                  # the policy network, on localhost:8765
 .venv/bin/python -m diplobot local player me --password secret   # an account to log on with
-DIPLOBOT_POLICY_URL=http://localhost:8765 .venv/bin/python -m diplobot run    # leave this running
+.venv/bin/python -m diplobot run                             # leave this running
 ```
 
 Then log on at http://localhost:43000 and create the game on http://localhost:43000/botgamecreate.php (full press
 needs a place in the bot game queue: follow the page's "join the queue" link), or have diplobot create it:
 `.venv/bin/python -m diplobot local create-game --bots 6 --human me --phase-minutes 1440`.
 
-To watch bots play each other (with no press: bots only talk to humans): `local setup --bots 7`, then `local create-game --bots 7 --phase-minutes 60`.
+To watch bots play each other (with no press: bots only talk to humans): `local create-game --bots 7 --phase-minutes 60`.
+To compare the two planners, `configs/compare-planners.toml` seats one bot on the policy network against six on the
+heuristic planner (the commands are at the top of the file).
 
 ## Using it with any webDiplomacy server
 
 Only the site URL and API keys are needed. Ask the site admin for an API key per bot account (a row in
-`wD_ApiKeys`), put them in `config.toml` (see `config.example.toml`), and run `python -m diplobot run`. The bot plays
+`wD_ApiKeys`), name the accounts in `diplobot.toml` (or a `diplobot.local.toml` beside it) along with `server_url`,
+put the keys in `keys.toml` under `[keys]` (`account = "key"`), and run `python -m diplobot run`. The bot plays
 every active game its accounts are members of. Bot accounts can join open games with `game/join`; on a dev stack
 `local create-game` seats them directly.
 
@@ -152,17 +156,30 @@ every active game its accounts are members of. Bot accounts can join open games 
 | Command | What it does |
 |---|---|
 | `run [--once] [--game N] [--no-llm]` | Play: poll the server and act for every configured account |
+| any command `-c FILE [-c FILE ...]` | Read these settings files instead of `diplobot.toml` + `diplobot.local.toml` (later ones win) |
 | `check --game N` | Submit every generated order in game N and verify the server accepts each one (overwrites the bots' saved orders for that phase) |
 | `say --game N --to France "message" [--wait 120]` | Send a message as the `[tester]` account and wait for the reply |
-| `local setup [--bots 6] [--tester NAME] [--model M]` | Create bot accounts and API keys on the docker stack, write `config.toml` |
+| `local setup [--tester NAME]` | Create the configured bots' accounts (and the tester's) on the docker stack; write their API keys to `keys.toml` |
 | `local player NAME --password PW` | Create an account to log on to the site with (an admin) |
-| `local create-game [--bots 7] [--human NAME] [--with-tester] [--phase-minutes N]` | Create and start a game |
+| `local create-game [--bots 7] [--human NAME] [--with-tester] [--phase-minutes N] [--press P]` | Create and start a game with the first N configured bots |
 | `local make-admin NAME` | Make a registered user an admin |
 | `local unpause` | Re-enable game processing after the stack has been down for a while |
 
 ## Configuration
 
-See `config.example.toml`. The main knobs:
+Everything but secrets is in the repository:
+
+- `diplobot.toml`: the settings and the bots (account names, personas, planners), commented. Edit it to change how
+  the bots play; `docker compose restart bots` picks changes up.
+- `configs/`: variations layered on top with `-c diplobot.toml -c configs/NAME.toml` (tables merge key by key; a
+  `[[bots]]` list replaces the base one): `compare-planners.toml` (the planner comparison) and `obedient-test.toml`
+  (obedient bots and a tester account to command them).
+- `diplobot.local.toml` (optional, not committed): your own changes, read after `diplobot.toml`.
+- `keys.toml` (not committed): API keys by account name under `[keys]`, the `[tester]`'s key, and an `[llm]
+  api_key` for a hosted model. `local setup` writes it for a local stack; `keys_file` or `DIPLOBOT_KEYS_FILE` moves
+  it.
+
+The main knobs:
 
 - `negotiation_seconds`: how long bots talk before readying their movement orders (orders are saved from the
   first poll, so nothing is missed if the deadline comes first). Once every human player is ready the bots ready up

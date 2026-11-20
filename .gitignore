@@ -5,7 +5,9 @@ __pycache__/
 # bot memory and logs
 .diplobot*/
 logs/
-# configs hold API keys
+# secrets and personal settings (diplobot.toml and configs/ are committed)
+keys.toml
+diplobot.local.toml
+# the old all-in-one config files, which held API keys
 config.toml
 config.*.toml
-!config.example.toml
