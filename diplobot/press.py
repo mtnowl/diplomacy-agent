@@ -71,6 +71,12 @@ class Decision:
 
 
 # ---------------------------------------------------------------------- briefing text
+def without_order_lists(text: str) -> str:
+    """One of our replies without the orders listed under it ("Orders: ...", "Plan this turn: ..."): they belong to
+    the turn it was sent, and a model shown them takes them for something asked now."""
+    return re.split(r"\n\n(?:Orders|Plan this turn): ", text)[0]
+
+
 def turn_label(turn: int | None) -> str:
     """A game turn number as players say it: 0 is "Spring 1901", 3 is "Autumn 1902"."""
     if turn is None or turn < 0:
@@ -367,8 +373,11 @@ class Negotiator:
         if convo and convo[-1]["text"] == text and convo[-1]["from"] == m.country_name(sender):
             convo = convo[:-1]          # the new message itself is already in the conversation
         if convo[-8:]:
-            lines.append("Recent messages between us (oldest first):")
-            lines += [f"{c['from']}: {m.expand_abbreviations(c['text'])}" for c in convo[-8:]]
+            lines.append(f"Recent messages between us (oldest first, each marked with the turn it was sent; it is now "
+                         f"{self.s.turn_text}, and orders from earlier turns are over):")
+            for c in convo[-8:]:
+                said = without_order_lists(c["text"]) if c["from"] == self.me_name else c["text"]
+                lines.append(f"[{turn_label(c.get('turn'))}] {c['from']}: {m.expand_abbreviations(said)}")
         pending = self.mem.pending.get(str(sender))
         if pending:
             lines.append(f"Our last proposal to them: \"{pending.get('text', '')}\"")
@@ -816,10 +825,7 @@ class Negotiator:
             return fallback
         lines = []
         for c in self.mem.conversation(to, 8):
-            text = c["text"]
-            if c["from"] == self.me_name:
-                # the orders listed under our earlier replies belong to their turn; left in, the model repeats them
-                text = re.split(r"\n\n(?:Orders|Plan this turn): ", text)[0]
+            text = without_order_lists(c["text"]) if c["from"] == self.me_name else c["text"]
             # as written: spelled-out abbreviations ("mar (Marseilles) s (supports)") get copied into the reply
             lines.append(f"[{turn_label(c.get('turn'))}] {c['from']}: {text}")
         convo = "\n".join(lines) or "(no messages yet)"

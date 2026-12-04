@@ -115,6 +115,20 @@ def test_bots_do_not_negotiate_with_bots(gmap, game_json):
     assert not mem.active(s.turn, country=GERMANY) and mem.active(s.turn, kind="peace", country=ENGLAND)
 
 
+def test_a_message_sent_again_is_answered_again(gmap, game_json):
+    """A player who sends the same message again didn't get what they wanted from the first answer."""
+    s = make_state(gmap, game_json, "France")
+    s.members[ENGLAND].is_bot = False
+    mem = GameMemory(game_id=1, country=FRANCE)
+    bot = _bot()
+    nego = Negotiator(said({"type": "dmz", "territories": ["Burgundy"]}), s, mem,
+                      persona=bot.account.resolved_persona())
+    for i in range(2):
+        msg = {"id": i, "timeSent": i, "fromCountryID": ENGLAND, "toCountryID": FRANCE, "message": "keep out of bur"}
+        bot._handle_messages(SimpleNamespace(state=s, context={"messages": {"messages": [msg]}}), mem, nego, None, "")
+    assert bot.client.sent == [ENGLAND, ENGLAND]
+
+
 def test_bots_ready_up_as_soon_as_the_humans_are(gmap, game_json):
     import time
     s = make_state(gmap, game_json, "France")
