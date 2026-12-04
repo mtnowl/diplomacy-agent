@@ -5,6 +5,7 @@ import json
 import logging
 import random
 import time
+import zlib
 from pathlib import Path
 
 from .api import WebDipClient, WebDipError
@@ -110,7 +111,8 @@ class DiploBot:
             self.log.info("%s new phase", tag)
 
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
-        plan_seed = hash((game_id, s.me, phase_key))
+        # the same in every process (unlike hash() of a str), so a restart mid-phase plans what it planned before
+        plan_seed = zlib.crc32(f"{game_id}-{s.me}-{phase_key}".encode())
         nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
                           rng=random.Random(plan_seed), plan_seed=plan_seed,
                           plan_with=lambda r: self._plan(s, r, plan_seed))
@@ -229,7 +231,10 @@ class DiploBot:
             if repeat:
                 self.log.info("%s    (same message as before; not answering again)", tag)
                 continue
-            if mem.sent_this_phase.get(str(sender), 0) >= self.cfg.max_replies_per_phase:
+            # an obedient bot only ever answers, and whatever it was asked is already agreed above: it always
+            # confirms, so a player is never left guessing whether an order was taken
+            if not nego.persona.obedient and \
+                    mem.sent_this_phase.get(str(sender), 0) >= self.cfg.max_replies_per_phase:
                 self.log.info("%s    (reply limit reached for %s this phase)", tag, name)
                 continue
             reply = nego.compose_reply(sender, text, decisions, settled)

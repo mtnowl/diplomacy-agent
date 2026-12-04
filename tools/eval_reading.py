@@ -103,6 +103,17 @@ CASES = [
     ("France", "England", FRANCE_MID, "attack italy only", [("directive", "attack", "Italy", True)]),
     ("France", "England", FRANCE_MID, "leave germany alone", [("directive", "avoid", "Germany", False)]),
     ("Italy", "Turkey", ITALY_MID, "take tri", [("directive", "take", None, False, "Trieste")]),
+    # read in the light of the conversation: the earlier messages (speaker, text), then the new one
+    ("France", "England", START, [("England", "move out of par"),
+                                  ("France", "Happy to, but I'll keep it where it is.\n\nOrders: A Par H."),
+                                  "I said move out, not hold"],
+     [("order", "Paris", "leave", None, None)]),
+    ("France", "Italy", START, [("Italy", "mar-spa"), ("France", "Will do.\n\nOrders: A Mar - Spa."),
+                                "actually make it a hold instead"],
+     [("order", "Marseilles", "hold", None, None)]),
+    ("France", "England", START, [("England", "par-pic"), ("France", "Of course.\n\nOrders: A Par - Pic."),
+                                  "sorry, I meant bur"],
+     [("order", "Paris", "move", None, "Burgundy")]),
 ]
 
 
@@ -154,6 +165,9 @@ def main() -> None:
     right = total = 0
     started = time.monotonic()
     for country, sender, units, text, expected, *maybe in CASES:
+        history = []
+        if isinstance(text, list):
+            history, text = text[:-1], text[-1]
         if args.only and args.only not in text:
             continue
         s = board(gmap, game_json, country, units)
@@ -162,7 +176,10 @@ def main() -> None:
         got_right, wrong = 0, []
         for _ in range(args.runs):
             raw = Recording(llm)
-            nego = Negotiator(raw, s, GameMemory(game_id=1, country=s.me), persona="obedient")
+            mem = GameMemory(game_id=1, country=s.me)
+            for who, said in history:
+                mem.add_message(COUNTRIES[sender], who, said, s.turn)
+            nego = Negotiator(raw, s, mem, persona="obedient")
             try:
                 got = readings(gmap, nego.interpret(COUNTRIES[sender], text))
             except LLMError as exc:

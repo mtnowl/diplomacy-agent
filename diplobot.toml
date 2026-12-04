@@ -19,6 +19,7 @@ negotiation_seconds = 120
 # check for that this often.
 ready_check_seconds = 2
 # Messages a bot sends to any one player per phase. Bots only ever talk to human players, never to each other.
+# Obedient bots have no limit: they only answer, and always confirm what they were asked.
 max_replies_per_phase = 4
 # Conversations a bot starts per movement phase (two more in the first spring)
 max_openers_per_phase = 3

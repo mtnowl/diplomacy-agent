@@ -251,16 +251,6 @@ EXTRACT_EXAMPLES = [
      '"exclusive": true}, {"type": "directive", "action": "take", "territories": ["Venice"]}]}'),
 ]
 
-# words that point at our units without naming where they are: "all of them", "the rest hold", "your fleet"
-_COLLECTIVE = re.compile(r"\b(?:all|every\w*|each|rest|others?|them|those|these|units?|arm(?:y|ies)|fleets?)\b", re.I)
-REGIONS = {
-    "balkans": ["Serbia", "Bulgaria", "Rumania", "Greece", "Albania"],
-    "scandinavia": ["Norway", "Sweden", "Denmark", "Finland"],
-    "low countries": ["Holland", "Belgium"],
-    "iberia": ["Spain", "Portugal"],
-}
-
-
 class Negotiator:
     def __init__(self, llm: LLM | None, state: GameState, memory: GameMemory, persona: Persona | str | None = None,
                  rng: random.Random | None = None, plan_seed: int | None = None,
@@ -348,23 +338,6 @@ class Negotiator:
                 exclusive=p.get("exclusive") is True,
                 also=p.get("also") is True,
             )))
-        # A model order must be about something the message mentions: a small model turned "don't go to eng" into
-        # "everything holds". Orders are kept for units the message names (or names the region of), refers to as a
-        # group ("all of them", "the rest"), or whose destination it names ("go to Burgundy").
-        m = self.s.map
-        mentioned = {m.parent(t) for _, _, t, _ in m.mentions(text)}
-        mentioned |= {m.parent(t) for name, members in REGIONS.items() if re.search(rf"\b{name}\b", text, re.I)
-                      for t in (m.find(x) for x in members) if t is not None}
-        collective = bool(_COLLECTIVE.search(text))
-
-        def about_this_message(p: Proposal) -> bool:
-            return p.type != "order" or p.unit is None or collective or bool({p.unit, p.frm, p.to} & mentioned)
-
-        dropped = [p for p in props if not about_this_message(p)]
-        if dropped:
-            log.info("Ignoring the model's orders the message doesn't ask for: %s",
-                     "; ".join(f"{p.action} {m.name(p.unit)}" for p in dropped))
-            props = [p for p in props if about_this_message(p)]
         if len(props) > 1:
             props = [p for p in props if p.type != "other"]
         answer = str(data.get("answer_to_our_proposal") or "none").lower()
