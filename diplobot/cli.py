@@ -37,7 +37,8 @@ def cmd_setup(args) -> int:
         stack.init_site()
     keys = {}
     for b in cfg.bots:
-        uid = stack.ensure_user(b.name, bot=True)
+        # a coach runs on a player's own account (usually created already, by compose's init or `local player`)
+        uid = stack.ensure_user(b.name, bot=not b.is_coach)
         keys[b.name] = stack.ensure_api_key(uid, b.name)
     tester = None
     name = args.tester or cfg.tester.name
@@ -61,7 +62,7 @@ def cmd_create_game(args) -> int:
     from .local import LocalStack
     stack = LocalStack(db_container=args.db_container, php_container=args.php_container)
     cfg = Config.load(args.config)
-    names = [b.name for b in cfg.bots][: args.bots]
+    names = [b.name for b in cfg.players][: args.bots]
     users = list(args.human or [])
     if args.with_tester:
         if not cfg.tester.name:
@@ -109,7 +110,7 @@ def cmd_check(args) -> int:
     from .validate import validate_game
     cfg = Config.load(args.config)
     total = failed = 0
-    for b in cfg.bots:
+    for b in cfg.players:       # never a coach: this overwrites the account's saved orders
         client = WebDipClient(cfg.server_url, b.api_key)
         try:
             t, f = validate_game(client, args.game, limit=args.limit)
@@ -159,6 +160,20 @@ def cmd_say(args) -> int:
     return 0
 
 
+def cmd_coach(args) -> int:
+    from .coach import run_coaches
+    cfg = Config.load(args.config)
+    if args.port:
+        cfg.coach_port = args.port
+    if not cfg.coaches:
+        raise SystemExit("No coach configured: add a [[bots]] entry with your account's name and persona = \"coach\"")
+    missing = [b.name for b in cfg.coaches if not b.api_key]
+    if missing:
+        raise SystemExit(f"No API key for {', '.join(missing)} in {cfg.keys_file}: run `diplobot local setup`")
+    run_coaches(cfg)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="diplobot", description="A full-press Diplomacy bot for webDiplomacy")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -171,6 +186,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="no language model: for no-press games (bots can't read messages)")
     p.add_argument("--game", type=int, action="append", help="only play this game ID (repeatable)")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("coach", help="only the coaches' web page (`run` serves it too, beside the bots)")
+    p.add_argument("-c", "--config", action="append", help=CONFIG_HELP)
+    p.add_argument("--port", type=int, help="port for the page (default: coach_port, 43100)")
+    p.set_defaults(func=cmd_coach)
 
     p = sub.add_parser("check", help="submit every generated order in a game to check the server accepts them")
     p.add_argument("-c", "--config", action="append", help=CONFIG_HELP)

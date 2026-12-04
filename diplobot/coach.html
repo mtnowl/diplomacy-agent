@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Diplomacy Coach</title>
+<style>
+:root {
+  --bg: #f6f4ef; --panel: #ffffff; --ink: #1d1f22; --muted: #6b6f76; --line: #e3dfd6;
+  --accent: #2f5d8a; --accent-ink: #ffffff; --you: #e8eef5; --coach: #ffffff; --warn: #9a5b00; --bad: #a33;
+  --good: #2d7a46;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171a; --panel: #1e2125; --ink: #e8e6e1; --muted: #9a9ea6; --line: #30343a;
+    --accent: #6b9fd1; --accent-ink: #0d1117; --you: #23313f; --coach: #1e2125; --warn: #e0a54a; --bad: #e07070;
+    --good: #6cc38a;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+       display: flex; flex-direction: column; }
+header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 16px;
+         border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 16px; margin: 0; font-weight: 650; }
+header .where { color: var(--muted); font-size: 14px; }
+header .spacer { flex: 1; }
+select, button, textarea { font: inherit; color: inherit; }
+select { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; max-width: 100%; }
+button { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+button:hover { border-color: var(--muted); }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+main { flex: 1; display: grid; grid-template-columns: minmax(280px, 380px) 1fr; min-height: 0; }
+aside { border-right: 1px solid var(--line); overflow-y: auto; padding: 12px 16px 24px; }
+aside section { margin-bottom: 18px; }
+aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 6px;
+           font-weight: 650; }
+aside ul { list-style: none; margin: 0; padding: 0; }
+aside li { padding: 2px 0; font-size: 14px; }
+aside .note { color: var(--muted); font-size: 13px; }
+aside .country { font-weight: 600; font-size: 13px; margin-top: 6px; }
+.status { font-size: 13px; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--line); display: inline-block;
+          margin-bottom: 6px; }
+.status.unsaved { color: var(--warn); border-color: var(--warn); }
+.status.ready { color: var(--good); border-color: var(--good); }
+.ok { color: var(--good); } .fail { color: var(--bad); }
+.centres { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 14px; }
+.chat { display: flex; flex-direction: column; min-height: 0; }
+.log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.msg { max-width: 760px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--line); white-space: pre-wrap;
+       overflow-wrap: anywhere; }
+.msg.you { background: var(--you); align-self: flex-end; border-color: transparent; }
+.msg.coach { background: var(--coach); align-self: flex-start; }
+.msg .meta { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+.msg.error { border-color: var(--bad); color: var(--bad); }
+.empty { color: var(--muted); margin: auto; text-align: center; max-width: 420px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px 8px; }
+.chips button { font-size: 13px; border-radius: 14px; }
+form { display: flex; gap: 8px; padding: 10px 16px 14px; border-top: 1px solid var(--line); background: var(--panel); }
+textarea { flex: 1; resize: none; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg);
+           min-height: 42px; max-height: 200px; }
+.thinking { color: var(--muted); font-style: italic; }
+@media (max-width: 760px) {
+  main { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  aside { border-right: 0; border-bottom: 1px solid var(--line); max-height: 38vh; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>Diplomacy Coach</h1>
+  <select id="game" aria-label="Game"></select>
+  <span class="where" id="where"></span>
+  <span class="spacer"></span>
+  <button id="refresh" title="Read the game again (it is also re-read every 20 seconds)">Refresh</button>
+  <button id="forget" title="Start a new conversation about this game">New conversation</button>
+</header>
+<main>
+  <aside id="sees"><p class="note">Loading…</p></aside>
+  <div class="chat">
+    <div class="log" id="log"></div>
+    <div class="chips" id="chips"></div>
+    <form id="form">
+      <textarea id="q" rows="1" placeholder="Ask your coach… (Enter to send, Shift+Enter for a new line)"></textarea>
+      <button class="primary" id="send" type="submit">Ask</button>
+    </form>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const SUGGESTIONS = ["What should I order this turn?", "Check my saved orders", "Who can I trust, and who is lying?",
+                     "Who should I attack?", "Write a message to my best potential ally"];
+let games = [], current = null, view = null, busy = false;
+
+function store(k, v) { try { v === undefined ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
+function load(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) k === "class" ? e.className = v : e.setAttribute(k, v);
+  for (const c of kids) if (c != null) e.append(c);
+  return e;
+}
+async function api(path, body) {
+  const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"},
+                                      body: JSON.stringify(body)} : {});
+  const data = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
+  if (!r.ok || data.error) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+const key = (g) => `${g.coach}/${g.gameID}`;
+
+async function loadGames() {
+  try {
+    games = (await api("/api/games")).games;
+  } catch (e) { $("sees").replaceChildren(el("p", {class: "note fail"}, e.message)); return; }
+  const sel = $("game");
+  sel.replaceChildren(...games.map(g => el("option", {value: key(g)},
+      `#${g.gameID} ${g.name}${g.over ? " (over)" : ` · ${g.turnText}`}${new Set(games.map(x => x.coach)).size > 1 ? ` · ${g.coach}` : ""}`)));
+  if (!games.length) { $("sees").replaceChildren(el("p", {class: "note"}, "You aren't in any games yet.")); return; }
+  const saved = load("coach.game");
+  current = games.find(g => key(g) === saved) || games[0];
+  sel.value = key(current);
+  await refresh(true);
+}
+
+async function refresh(showLoading) {
+  if (!current) return;
+  if (showLoading) $("sees").replaceChildren(el("p", {class: "note"}, "Reading the game…"));
+  try {
+    view = await api(`/api/game?coach=${encodeURIComponent(current.coach)}&game=${current.gameID}`);
+    render();
+  } catch (e) {
+    $("sees").replaceChildren(el("p", {class: "note fail"}, e.message));
+  }
+}
+
+function list(items, cls) { return el("ul", {}, ...items.map(t => el("li", cls ? {class: cls(t)} : {}, t))); }
+
+function render() {
+  const v = view;
+  let deadline = "";
+  if (v.deadline) {
+    const mins = Math.round((v.deadline * 1000 - Date.now()) / 60000);
+    deadline = mins >= 0 ? ` · ${mins >= 120 ? Math.round(mins / 60) + " h" : mins + " min"} left` : " · due now";
+  }
+  $("where").textContent = `${v.country} · ${v.turnText} ${v.phase}${deadline}`;
+  const s = [];
+  const statusCls = /ready/.test(v.status) && !/not yet/.test(v.status) ? "ready" : /none saved/.test(v.status) ? "unsaved" : "";
+  s.push(el("section", {}, el("h2", {}, "Your orders"), el("span", {class: `status ${statusCls}`}, v.status),
+            v.saved.length ? list(v.saved) : null));
+  if (v.suggested.length)
+    s.push(el("section", {}, el("h2", {}, "Policy network would order"),
+              v.goals ? el("p", {class: "note"}, `Aiming at ${v.goals}.`) : null, list(v.suggested)));
+  const pred = Object.entries(v.predicted);
+  if (pred.length)
+    s.push(el("section", {}, el("h2", {}, "Others' likely orders"),
+              ...pred.flatMap(([c, os]) => [el("div", {class: "country"}, c), list(os)])));
+  const last = Object.entries(v.lastTurn);
+  if (last.length)
+    s.push(el("section", {}, el("h2", {}, `Last turn · ${v.lastTurnText}`),
+              ...last.flatMap(([c, os]) => [el("div", {class: "country"}, c),
+                                            list(os, t => /\((failed|dislodged)\)/.test(t) ? "fail" : /succeeded/.test(t) ? "ok" : "")])));
+  s.push(el("section", {}, el("h2", {}, "Supply centres"),
+            el("div", {class: "centres"}, ...Object.entries(v.centres).map(([c, n]) => el("span", {}, `${c} ${n}`)))));
+  s.push(el("section", {}, el("h2", {}, "Also sees"),
+            el("p", {class: "note"}, `${v.messages} message${v.messages === 1 ? "" : "s"} (yours and the public ones)` +
+               (v.ready.length ? `; ready: ${v.ready.join(", ")}` : "") +
+               ". Orders show here once you save them on the board.")));
+  $("sees").replaceChildren(...s);
+  renderLog();
+}
+
+function bubble(from, text, meta, extra = "") {
+  return el("div", {class: `msg ${from === "You" ? "you" : "coach"} ${extra}`},
+            meta ? el("div", {class: "meta"}, meta) : null, text);
+}
+
+function renderLog(pending) {
+  const log = $("log");
+  const convo = view ? view.conversation : [];
+  const kids = convo.map(c => bubble(c.from, c.text, c.from === "You" ? null : `Coach · ${c.turn}`));
+  if (pending) kids.push(...pending);
+  if (!kids.length)
+    kids.push(el("div", {class: "empty"}, "Ask anything about this game. The coach sees the board, your messages and " +
+                 "the orders you've saved, plus what the policy network makes of the position."));
+  log.replaceChildren(...kids);
+  log.scrollTop = log.scrollHeight;
+  $("chips").replaceChildren(...(convo.length ? [] : SUGGESTIONS.map(t => {
+    const b = el("button", {type: "button"}, t); b.onclick = () => ask(t); return b;
+  })));
+}
+
+async function ask(question) {
+  question = question.trim();
+  if (!question || busy || !current) return;
+  busy = true; $("send").disabled = true; $("q").value = ""; autosize();
+  const mine = bubble("You", question);
+  renderLog([mine, el("div", {class: "msg coach thinking"}, "Thinking… (reading the game again first)")]);
+  try {
+    const r = await api("/api/ask", {coach: current.coach, game: current.gameID, question});
+    view = r.view; render();
+  } catch (e) {
+    renderLog([mine, bubble("Coach", e.message, "Error", "error")]);
+    $("q").value = question;
+  } finally { busy = false; $("send").disabled = false; $("q").focus(); }
+}
+
+function autosize() { const q = $("q"); q.style.height = "auto"; q.style.height = Math.min(q.scrollHeight, 200) + "px"; }
+
+$("form").onsubmit = (e) => { e.preventDefault(); ask($("q").value); };
+$("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask($("q").value); } });
+$("q").addEventListener("input", autosize);
+$("game").onchange = () => { current = games.find(g => key(g) === $("game").value); store("coach.game", key(current)); refresh(true); };
+$("refresh").onclick = () => refresh(false);
+$("forget").onclick = async () => {
+  if (!current || busy || !confirm("Start a new conversation about this game? The coach forgets this one.")) return;
+  try { view = await api("/api/forget", {coach: current.coach, game: current.gameID}); render(); }
+  catch (e) { alert(e.message); }
+};
+setInterval(() => { if (!busy && document.visibilityState === "visible") refresh(false); }, 20000);
+loadGames();
+</script>
+</body>
+</html>

@@ -102,6 +102,23 @@ persona = "obedient"
 name = "dipgpt7"
 persona = "obedient"
 
+# Your coach: persona = "coach" on YOUR account (compose's PLAYER_NAME, "player" by default) makes a bot that plays
+# nothing and talks to nobody, but answers your questions at http://localhost:43100 (coach_port). Running on your
+# account, it sees what you see: the board, your private messages, the orders you've saved but not yet readied.
+# It also shows what the policy network would order for you and what it expects the other powers to order.
+# `local setup` gives the account an API key. It writes with [llms.coach] (Claude Sonnet through Claude Code, like
+# configs/claude-england.toml: needs [llm] oauth_token in keys.toml); drop the llm line to use [llm] instead.
+[[bots]]
+name = "player"
+persona = "coach"
+llm = "coach"
+
+[llms.coach]
+provider = "claude-code"
+model = "sonnet"
+effort = "low"
+timeout = 300
+
 # A non-bot account for talking to the bots from the command line (`diplobot say`); `local setup` creates it
 [tester]
 name = "tester1"

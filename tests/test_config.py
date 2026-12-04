@@ -53,8 +53,9 @@ def test_the_committed_settings_load_and_hold_no_secrets(clean_env, monkeypatch)
     monkeypatch.chdir(ROOT)
     monkeypatch.setenv("DIPLOBOT_KEYS_FILE", "/nonexistent/keys.toml")
     main = Config.load(["diplobot.toml"])
-    assert main.planner == "policy" and len(main.bots) == 7
-    assert all(b.name.startswith("dipgpt") for b in main.bots)
+    assert main.planner == "policy" and len(main.players) == 7
+    assert all(b.name.startswith("dipgpt") for b in main.players)
+    assert [(b.name, b.llm) for b in main.coaches] == [("player", "coach")]
     for f in [ROOT / "diplobot.toml", *sorted((ROOT / "configs").glob("*.toml"))]:
         assert "api_key = \"" not in f.read_text().replace('api_key = ""', ""), f
         assert "oauth_token = \"" not in f.read_text().replace('oauth_token = ""', ""), f

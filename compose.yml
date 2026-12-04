@@ -18,7 +18,7 @@
 #   policy      the policy network that chooses the bots' orders (Meta's no-press Diplodocus model, on CPU); the
 #               first build takes several minutes
 #   bots        creates the accounts of the bots in diplobot.toml, writes their API keys to keys.toml and plays
-#               every game they're in
+#               every game they're in; also serves your coach at http://localhost:43100
 #   queue       keeps full press available on "Create a new game against bots" for every account
 #   ready       prints the URL and your log-on, then exits
 #
@@ -108,11 +108,14 @@ services:
     user: "${DOCKER_UID:-1000}:${DOCKER_GID:-1000}"
     volumes:
       - "./:/app"
+    # your coach's page (a [[bots]] entry with persona = "coach"), on this machine only: it shows your messages
+    ports: ["127.0.0.1:43100:43100"]
     environment:
       DIPLOBOT_SERVER_URL: "http://webserver"
       DIPLOBOT_LLM_URL: "http://ollama:11434/v1"
       DIPLOBOT_POLICY_URL: "http://policy:8765"
       DIPLOBOT_LLM_MODEL: "${DIPLOBOT_LLM_MODEL:-}"
+      DIPLOBOT_COACH_HOST: "0.0.0.0"
     command:
       - sh
       - -c
@@ -170,6 +173,8 @@ services:
           On "Create a new game against bots": name the game, pick Classic and your country, leave
           "Full-press" selected and press Create. The other six countries are diplobot bots; write
           to them in the board's press panel. A turn moves on as soon as everyone is ready.
+
+          Your coach (sees your board, messages and saved orders):  http://localhost:43100
 
           Bots: docker compose logs -f bots      Stop: docker compose stop  (not down)
         ==========================================================================================

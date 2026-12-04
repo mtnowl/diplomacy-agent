@@ -92,6 +92,11 @@ class BotConfig:
     def resolved_persona(self) -> Persona:
         return resolve(self.persona, self.voice or None)
 
+    @property
+    def is_coach(self) -> bool:
+        """A coach (persona = "coach") runs on a player's own account and only advises them; it never plays."""
+        return self.resolved_persona().coaches
+
 
 @dataclass
 class TesterConfig:
@@ -112,6 +117,8 @@ class Config:
     max_openers_per_phase: int = 3         # conversations a bot starts in a movement phase
     parallel_bots: int = 4                 # bots working on a game at once (the model server's parallel requests)
     planner: str = "policy"                # how bots choose orders: "policy" (the network) or "heuristic"
+    coach_host: str = "127.0.0.1"          # where the coaches' web page listens (see coach.py)
+    coach_port: int = 43100
     keys_file: Path = Path(DEFAULT_KEYS_FILE)
     llm: LLMConfig = field(default_factory=LLMConfig)
     llms: dict[str, LLMConfig] = field(default_factory=dict)   # other models, by name: [llms.NAME]
@@ -143,7 +150,8 @@ class Config:
 
         cfg = cls(files=files, keys_file=keys_file)
         for key in ("server_url", "poll_seconds", "negotiation_seconds", "ready_check_seconds",
-                    "max_replies_per_phase", "max_openers_per_phase", "parallel_bots", "planner"):
+                    "max_replies_per_phase", "max_openers_per_phase", "parallel_bots", "planner",
+                    "coach_host", "coach_port"):
             if key in data:
                 setattr(cfg, key, type(getattr(cfg, key))(data[key]))
         if "data_dir" in data:
@@ -181,6 +189,7 @@ class Config:
         cfg.server_url = env.get("DIPLOBOT_SERVER_URL", cfg.server_url)
         cfg.policy.url = env.get("DIPLOBOT_POLICY_URL", cfg.policy.url)
         cfg.planner = env.get("DIPLOBOT_PLANNER", cfg.planner)
+        cfg.coach_host = env.get("DIPLOBOT_COACH_HOST", cfg.coach_host)
         if cfg.planner not in PLANNERS:
             raise ValueError(f"planner must be \"policy\" or \"heuristic\", not {cfg.planner!r}")
         return cfg
@@ -202,6 +211,15 @@ class Config:
             if cid == country:
                 return name
         return bot.llm
+
+    @property
+    def players(self) -> list[BotConfig]:
+        """The bots that play their games (everyone but the coaches)."""
+        return [b for b in self.bots if not b.is_coach]
+
+    @property
+    def coaches(self) -> list[BotConfig]:
+        return [b for b in self.bots if b.is_coach]
 
     def missing_keys(self) -> list[str]:
         return [b.name for b in self.bots if not b.api_key]

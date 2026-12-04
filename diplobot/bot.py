@@ -45,6 +45,8 @@ class DiploBot:
 
     # ------------------------------------------------------------------ outer loop
     def poll_once(self) -> None:
+        if self.account.is_coach:
+            return          # a coach only answers its player's questions (coach.py); it never plays
         try:
             games = self.client.list_games()
         except WebDipError as exc:
@@ -398,6 +400,7 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
     else:
         log.warning("No language model: fine for no-press games, but a game where a player writes to a bot stops "
                     "with an error until [llm] is enabled")
+    # coaches plan too: they show their player what the planner would order
     policy_bots = [b.name for b in cfg.bots if b.resolved_planner(cfg.planner) == "policy"]
     if policy_bots:
         if not cfg.policy.url:
@@ -415,12 +418,19 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
     heuristic_bots = [b.name for b in cfg.bots if b.name not in policy_bots]
     if heuristic_bots:
         log.info("The heuristic planner chooses orders for %s", ", ".join(heuristic_bots))
+    server = None
+    if cfg.coaches and not once:
+        from .coach import make_coaches, serve
+        server = serve(make_coaches(cfg, names, bool(policy_bots)), cfg)
     # each bot its own connections to the models and the policy service, as they run on threads of their own
     bots = [DiploBot(cfg, acct, {n: make_llm(cfg.llm_settings(n)) for n in names} if cfg.llm.enabled else None,
                      only_games,
                      PolicyClient(cfg.policy.url, timeout=cfg.policy.timeout) if policy_bots else None)
-            for acct in cfg.bots]
+            for acct in cfg.players]
     if not bots:
+        if server:
+            from .coach import wait
+            return wait(server)     # only coaches: the page is all there is to run
         raise SystemExit("No bots configured: add [[bots]] entries with API keys to the config file")
     log.info("Running %d bot(s) against %s, %d at a time: %s", len(bots), cfg.server_url, cfg.parallel_bots,
              ", ".join(b.account.name for b in bots))

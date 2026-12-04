@@ -22,6 +22,8 @@ class Persona:
     puts_players_first: bool = False    # a player's attack or take goals take clear priority over its own: while
                                         # one is active, its own target waits and it only goes for centres that
                                         # don't compete (unowned ones, or a power it was told to attack)
+    coaches: bool = False       # runs on a player's own account and advises them when asked (coach.py): it plays
+                                # nothing itself (no orders, no messages, no votes)
 
 
 STANDARD_VOICE = "a pragmatic, friendly but shrewd diplomat"
@@ -38,6 +40,16 @@ PRESETS: dict[str, Persona] = {
         takes_initiative=False,
         shares_plans=True,
         puts_players_first=True,
+    ),
+    "coach": Persona(
+        name="coach",
+        voice="a seasoned, candid Diplomacy coach who explains the reasons behind every suggestion",
+        coaches=True,
+        summary="runs on your own account and answers your questions about the game from what you can see "
+                "(the board, your messages, your saved orders); never plays or talks to anyone itself",
+        holds_grudges=False,
+        takes_initiative=False,
+        shares_plans=True,
     ),
 }
 

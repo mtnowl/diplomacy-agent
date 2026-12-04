@@ -122,6 +122,24 @@ The first run takes a while (the database install, the board build, the policy n
 language model); after that it's up in seconds. `docker compose up -d` runs it in the background; `docker compose logs ready` shows the URL again and
 `docker compose logs -f bots` follows the bots.
 
+### Your coach
+
+Open http://localhost:43100 for a coach you can ask about your game: what to order, whether your saved orders have
+a mistake, who seems to be lying, what to say to whom, or to draft a message for you to send. It is a diplobot bot
+like the others with `persona = "coach"`, but it runs on **your** account (the `player` entry in `diplobot.toml`),
+so it sees exactly what you see: the board, last turn's results, your private messages and the public ones, and the
+orders you have saved on the board but not yet marked ready (it reads them again before every answer, and the page
+every 20 seconds). On top of that it uses the bots' own planning from your side of the board: the policy network's
+orders for your units, steered by the goals a bot would choose in your place, and the network's guess at what each
+other power will order. The coach plays nothing and talks to nobody: it never submits orders, sends messages or
+votes. Conversations are kept per game in `.diplobot/player/`.
+
+It writes with Claude Sonnet through Claude Code (`[llms.coach]` in `diplobot.toml`, signed in with the `[llm]
+oauth_token` in `keys.toml`, as for `configs/claude-england.toml`); drop its `llm` line to use the local model
+instead. If you log on with another name (`PLAYER_NAME`), change the coach entry's `name` to match. `python -m
+diplobot coach` runs the page alone, outside docker (with `claude` using your own login). Keep in mind the
+predictions come from the same network the bots play with, so against these bots they're a strong hint.
+
 **Stop it with `docker compose stop`, not `down`.** webDiplomacy's database lives inside its container, so removing
 the containers throws away every game and account.
 
@@ -169,6 +187,7 @@ every active game its accounts are members of. Bot accounts can join open games 
 |---|---|
 | `run [--once] [--game N] [--no-llm]` | Play: poll the server and act for every configured account |
 | any command `-c FILE [-c FILE ...]` | Read these settings files instead of `diplobot.toml` + `diplobot.local.toml` (later ones win) |
+| `coach [--port N]` | Only the coaches' web page (`run` serves it too, beside the bots) |
 | `check --game N` | Submit every generated order in game N and verify the server accepts each one (overwrites the bots' saved orders for that phase) |
 | `say --game N --to France "message" [--wait 120]` | Send a message as the `[tester]` account and wait for the reply |
 | `local setup [--tester NAME]` | Create the configured bots' accounts (and the tester's) on the docker stack; write their API keys to `keys.toml` |
@@ -229,6 +248,7 @@ The main knobs:
   | Preset | Behaviour |
   | --- | --- |
   | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, orders for its own units (move, hold, move out, support, convoy), goals (attack, leave alone, take, defend), draws. Refuses only what the rules make impossible, and says why. Never proposes anything itself (no openers, nothing new suggested in replies) and ignores betrayals: no accusations, no lost trust, no grudges. Shares its plans: asked what it will do, about its goals or strategy, it answers from the orders it will really give and lists them under its reply. Puts players first: while a player's attack or take goal is active, its own goals wait. |
+  | `coach` | Runs on a player's own account and plays nothing: no orders, messages or votes. Answers that player's questions on a web page (see [Your coach](#your-coach)) from what they can see plus the planner's view of the position. |
 
 Bots only negotiate with human players: they never message other bots and ignore messages from them, so in an
 all-bot game there is no press at all.
