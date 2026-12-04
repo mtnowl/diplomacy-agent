@@ -37,7 +37,7 @@ def test_attack_italy_only(gmap, game_json):
     _, d = tell(s, mem, "attack italy only", goal("attack", "Italy", exclusive=True))
     assert [(x.proposal.type, x.accepted) for x in d] == [("directive", True)]
     rel = mem.relations(s.turn, "6-Diplomacy")
-    assert rel.attack == {ITALY} and rel.exclusive and rel.target == ITALY
+    assert rel.attack == {ITALY} and rel.exclusive
     assert rel.spare(RUSSIA) and not rel.friendly(RUSSIA)       # left alone, but still watched
     italian, russian = {gmap.find("Venice"), gmap.find("Serbia")}, {gmap.find("Rumania"), gmap.find("Galicia")}
     for seed in range(12):

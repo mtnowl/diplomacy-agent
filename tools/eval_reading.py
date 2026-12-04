@@ -5,8 +5,8 @@ reading. Run it where the model is reachable, e.g. in the bots container:
 
     docker compose exec -T bots python tools/eval_reading.py [--runs 3] [--jobs 4] [--only SUBSTRING] [-v]
 
-Only orders (supports included), keep-out (dmz) proposals and standing goals are scored; peace, questions and the like
-are ignored.
+Only orders (supports included), keep-out (dmz) proposals, standing goals and questions about our plans are scored;
+peace, other questions and the like are ignored.
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ ITALY_MID = [("Italy", "Fleet", "Ionian Sea"), ("Italy", "Army", "Apulia"), ("It
 
 # (we are, sender, board, message, expected readings[, readings that may also appear])
 # a reading: ("order", unit, action, from, to) | ("dmz", territory, ...) |
-#            ("directive", action, power, exclusive, territory, ...)
+#            ("directive", action, power, exclusive, territory, ...) | ("plans",)
 CASES = [
     ("France", "England", START, "don't go to eng", [("dmz", "English Channel")]),
     ("France", "England", START, "stay out of the channel", [("dmz", "English Channel")]),
@@ -104,6 +104,13 @@ CASES = [
     ("France", "England", FRANCE_MID, "attack italy only", [("directive", "attack", "Italy", True)]),
     ("France", "England", FRANCE_MID, "leave germany alone", [("directive", "avoid", "Germany", False)]),
     ("Italy", "Turkey", ITALY_MID, "take tri", [("directive", "take", None, False, "Trieste")]),
+    # questions about our plans, goals and strategy (and one that isn't)
+    ("France", "England", START, "what are your plans?", [("plans",)]),
+    ("France", "Germany", START, "where is mar going this turn", [("plans",)]),
+    ("France", "Germany", START, "are you going to attack me?", [("plans",)]),
+    ("France", "England", FRANCE_MID, "so who are you going after?", [("plans",)]),
+    ("Italy", "Austria", ITALY_MID, "what do you think we should do about turkey", [("plans",)]),
+    ("France", "England", START, "how long have you been playing diplomacy?", []),
     # read in the light of the conversation: the earlier messages (speaker, text), then the new one
     ("France", "England", START, [("England", "move out of par"),
                                   ("France", "Happy to, but I'll keep it where it is.\n\nOrders: A Par H."),
@@ -149,6 +156,8 @@ def readings(gmap, interp) -> set:
         elif p.type == "directive":
             out.add(("directive", p.action, gmap.country_name(p.against) if p.against else None, bool(p.exclusive),
                      *sorted(n(t) for t in p.territories)))
+        elif p.type == "plans":
+            out.add(("plans",))
     return out
 
 
