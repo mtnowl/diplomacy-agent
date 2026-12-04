@@ -219,7 +219,6 @@ class DiploBot:
                 mem.mark_seen(mid)
                 continue
             name = s.map.country_name(sender)
-            repeat = any(c["from"] == name and c["text"] == text for c in mem.conversation(sender, 6))
             self.log.info("%s <- %s: %s", tag, name, text)
             try:
                 interp = nego.interpret(sender, text)
@@ -243,9 +242,6 @@ class DiploBot:
                           f" | agreed to our proposal: {', '.join(settled)}" if settled else "")
             substantive = [d for d in decisions if not d.redundant and d.proposal.type != "other"]
             if not (interp.needs_reply or substantive or settled):
-                continue
-            if repeat:
-                self.log.info("%s    (same message as before; not answering again)", tag)
                 continue
             # an obedient bot only ever answers, and whatever it was asked is already agreed above: it always
             # confirms, so a player is never left guessing whether an order was taken

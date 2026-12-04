@@ -39,6 +39,14 @@ FRANCE_MID = [("France", "Fleet", "English Channel"), ("France", "Army", "Picard
               ("France", "Fleet", "Mid-Atlantic Ocean"), ("England", "Fleet", "North Sea"),
               ("England", "Army", "Wales"), ("Germany", "Army", "Ruhr"), ("Germany", "Army", "Munich")]
 RUSSIA_START = None
+# Autumn 1901 (the board, then the turn): the game where an old turn's orders were read into a new message
+FRANCE_A1901 = ([("France", "Fleet", "Mid-Atlantic Ocean"), ("France", "Army", "Burgundy"),
+                 ("France", "Army", "Marseilles"), ("England", "Fleet", "Norwegian Sea"),
+                 ("England", "Army", "Yorkshire"), ("England", "Fleet", "North Sea")], 1)
+SPRING_1901 = [("England", "F Bre–MAO, A Par–Bur, A Mar S A Par–Bur", 0),
+               ("France", "Got it, England! F Bre -> MAO, A Par -> Bur, and A Mar supports Par -> Bur. Things are "
+                          "shaping up nicely together. Let's keep the momentum!\n\nOrders: F Bre -> MAO; A Par -> Bur; "
+                          "A Mar supports Par -> Bur.", 0)]
 ITALY_MID = [("Italy", "Fleet", "Ionian Sea"), ("Italy", "Army", "Apulia"), ("Italy", "Army", "Venice"),
              ("Italy", "Fleet", "Tyrrhenian Sea"), ("Austria", "Army", "Trieste"), ("Austria", "Army", "Serbia"),
              ("Turkey", "Fleet", "Aegean Sea"), ("Turkey", "Army", "Bulgaria")]
@@ -122,6 +130,16 @@ CASES = [
     ("France", "England", START, [("England", "par-pic"), ("France", "Of course.\n\nOrders: A Par - Pic."),
                                   "sorry, I meant bur"],
      [("order", "Paris", "move", None, "Burgundy")]),
+    # earlier turns' orders are over: (speaker, text, turn) for a message from another turn
+    ("France", "England", FRANCE_A1901, SPRING_1901 + ["A Bur support A Yor -> Bel (via convoy)"],
+     [("order", "Burgundy", "support", "Yorkshire", "Belgium")]),
+    ("France", "England", FRANCE_A1901, SPRING_1901 + [
+        ("England", "A Bur support A Yor -> Bel (via convoy)", 1),
+        ("France", "Thank you for the support request, England. I'm happy to have A Bur support A Mar S (supports) "
+                   "A Par (Par) -> Bur. Unfortunately, A Bur can't support A Yor -> Bel (via convoy) as it's already "
+                   "supporting another move. Let's keep working together!", 1),
+        "A Bur support A Yor -> Bel (via convoy)"],
+     [("order", "Burgundy", "support", "Yorkshire", "Belgium")]),
 ]
 
 
@@ -140,6 +158,10 @@ class Recording:
 
 
 def board(gmap, game_json, country, units):
+    if isinstance(units, tuple):        # (units, turn)
+        units, turn = units
+        return make_state(gmap, game_json, country, units=units, turn=turn,
+                          turn_text=f"{'Spring' if turn % 2 == 0 else 'Autumn'}, {1901 + turn // 2}")
     return make_state(gmap, game_json, country, units=units)
 
 
@@ -175,8 +197,8 @@ def read_case(case, runs: int, settings, gmap, game_json) -> tuple[int, list[str
     for _ in range(runs):
         raw = Recording(llm)
         mem = GameMemory(game_id=1, country=s.me)
-        for who, said in history:
-            mem.add_message(COUNTRIES[sender], who, said, s.turn)
+        for who, said, *turn in history:
+            mem.add_message(COUNTRIES[sender], who, said, turn[0] if turn else s.turn)
         nego = Negotiator(raw, s, mem, persona="obedient")
         try:
             got = readings(gmap, nego.interpret(COUNTRIES[sender], text))

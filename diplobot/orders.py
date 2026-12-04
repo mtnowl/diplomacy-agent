@@ -3,8 +3,8 @@
 Everything the bot submits comes from these generators, so every order it sends is one the server accepts:
 
 * Diplomacy: Hold; Move along a coastal border (or via a convoy chain of our own fleets); Support hold of any
-  occupied territory we could move to; Support move of a unit that can reach the target, into a territory we could
-  reach; Convoy (a fleet at sea carrying one of our armies along a chain of our fleets).
+  occupied territory we could move to; Support move of a unit that can reach the target, by land or by a convoy chain
+  of anyone's fleets (not including ours), into a territory we could reach; Convoy (a fleet at sea carrying one of our armies along a chain of our fleets).
 * Retreats: Retreat to an adjacent, empty territory that was not the attacker's origin and saw no standoff; Disband.
 * Builds: Build Army / Build Fleet on our own unoccupied home centres (any owned centre in build-anywhere variants);
   Destroy one of our units; Wait to leave a build unused.
@@ -54,7 +54,8 @@ class Order:
         if self.type == "Support hold":
             return f"{u} {n(self.terr)} supports {n(self.to)} to hold"
         if self.type == "Support move":
-            return f"{u} {n(self.terr)} supports {n(self.frm)} -> {n(self.to)}"
+            via = " (via convoy)" if self.convoy_path else ""
+            return f"{u} {n(self.terr)} supports {n(self.frm)} -> {n(self.to)}{via}"
         if self.type == "Convoy":
             return f"F {n(self.terr)} convoys {n(self.frm)} -> {n(self.to)}"
         if self.type == "Retreat":
@@ -69,8 +70,9 @@ class Order:
 
 
 # ---------------------------------------------------------------------- diplomacy phase
-def convoy_routes(state: GameState, army: Unit) -> dict[int, tuple[int, ...]]:
-    """Destinations an army on a coast can reach by a chain of our own fleets at sea, with the shortest chain.
+def convoy_routes(state: GameState, army: Unit, fleets: set[int] | None = None) -> dict[int, tuple[int, ...]]:
+    """Destinations an army on a coast can reach by a chain of fleets at sea, with the shortest chain. The fleets are
+    our own unless `fleets` names the sea territories to use.
 
     Returns {destination coast id: (army terr, fleet terr, ..., last fleet terr)}, the convoyPath format the server
     checks. Destinations reachable by a plain move are left out.
@@ -78,7 +80,8 @@ def convoy_routes(state: GameState, army: Unit) -> dict[int, tuple[int, ...]]:
     gmap = state.map
     if army.type != "Army" or gmap.terr[army.terr].type != "Coast":
         return {}
-    fleets = {u.terr for u in state.my_units if u.type == "Fleet" and gmap.terr[u.terr].type == "Sea"}
+    if fleets is None:
+        fleets = {u.terr for u in state.my_units if u.type == "Fleet" and gmap.terr[u.terr].type == "Sea"}
     if not fleets:
         return {}
     direct = {gmap.parent(t) for t in gmap.move_targets("Army", army.terr)}
@@ -115,6 +118,9 @@ def unit_options(state: GameState, unit: Unit) -> list[Order]:
         opts.append(Order("Move", to=to, via_convoy=True, convoy_path=path, **base))
 
     reach = gmap.support_reach(unit.type, unit.terr)
+    # a supported army may be convoyed by anyone's fleets, but not by the supporting unit itself
+    any_fleets = {u.terr for u in state.units if u.type == "Fleet" and not u.retreating
+                  and gmap.terr[u.terr].type == "Sea" and u.terr != unit.terr}
     for other in state.units:
         if other.retreating:
             continue
@@ -128,6 +134,10 @@ def unit_options(state: GameState, unit: Unit) -> list[Order]:
         for target in gmap.support_reach(other.type, other.terr):
             if target != my_parent and target != op and target in reach:
                 opts.append(Order("Support move", to=target, frm=op, **base))
+        # Support move of a convoyed army: the server wants the convoy chain with it
+        for target, path in convoy_routes(state, other, any_fleets).items():
+            if target != my_parent and target in reach:
+                opts.append(Order("Support move", to=target, frm=op, convoy_path=path, **base))
 
     if unit.type == "Fleet" and gmap.terr[unit.terr].type == "Sea":
         for army in state.my_units:

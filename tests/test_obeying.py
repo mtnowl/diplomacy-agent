@@ -142,18 +142,29 @@ def test_impossible_orders_are_refused_honestly(gmap, game_json):
     assert not mem.active(s.turn, kind="order")
 
 
+def test_supports_a_convoyed_move(gmap, game_json):
+    """A1901: "A Bur support A Yor -> Bel (via convoy)" was refused as impossible."""
+    s = make_state(gmap, game_json, "France", turn=1, turn_text="Autumn, 1901", units=[
+        ("France", "Army", "Burgundy"), ("England", "Army", "Yorkshire"), ("England", "Fleet", "North Sea")])
+    d, plans, _ = obey(s, "A Bur support A Yor -> Bel (via convoy)",
+                       said(order("Burgundy", "support", frm="Yorkshire", to="Belgium")), sender=ENGLAND)
+    assert d[0].accepted, d[0].reason
+    assert all(p["Burgundy"] == "A Burgundy supports Yorkshire -> Belgium (via convoy)" for p in plans)
+
+
 def test_model_reads_with_board_and_conversation(gmap, game_json):
     s = make_state(gmap, game_json, "Italy", units=[("Italy", "Army", "Serbia"), ("Russia", "Army", "Galicia")])
     mem = GameMemory(game_id=1, country=s.me)
     mem.add_message(RUSSIA, "Russia", "get out of the balkans", 0)
-    mem.add_message(RUSSIA, "Italy", "Which units do you mean?", 0)
+    mem.add_message(RUSSIA, "Italy", "Which units do you mean?\n\nOrders: A Ser H.", 0)
     mem.add_message(RUSSIA, "Russia", "all of them", 0)
     llm = said(order("Serbia", "leave"))
     nego = Negotiator(llm, s, mem, persona="obedient")
     interp = nego.interpret(RUSSIA, "all of them")
     prompt = llm.prompts[0]
     assert "Your units: A Serbia" in prompt and "Russia's units: A Galicia" in prompt
-    assert "Russia: get out of the balkans\nItaly: Which units do you mean?\n" in prompt
+    # each message marked with its turn, and without the orders listed under our replies (they were for that turn)
+    assert "[Spring 1901] Russia: get out of the balkans\n[Spring 1901] Italy: Which units do you mean?\n" in prompt
     assert prompt.count("all of them") == 1                    # the new message isn't repeated as history
     assert described(gmap, interp.proposals) == [("order", "leave", "Serbia", None, None)]
 

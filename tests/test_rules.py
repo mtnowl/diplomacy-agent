@@ -68,6 +68,25 @@ def test_convoy_routes(gmap, game_json):
     assert all(o.convoy_path[0] == wales.terr for o in moves)
 
 
+def test_supporting_a_convoyed_army(gmap, game_json):
+    """Any power's fleets can carry the supported army, but not the supporting fleet itself."""
+    s = make_state(gmap, game_json, "France", units=[
+        ("France", "Army", "Burgundy"), ("France", "Fleet", "North Sea"), ("England", "Army", "Yorkshire")])
+    bur, nth = (next(u for u in s.my_units if gmap.name(u.terr) == t) for t in ("Burgundy", "North Sea"))
+    sup = [o for o in unit_options(s, bur) if o.type == "Support move" and o.frm == gmap.find("Yorkshire")]
+    assert [(gmap.name(o.to), o.convoy_path) for o in sup] == [
+        ("Belgium", (gmap.find("Yorkshire"), gmap.find("North Sea")))]
+    assert sup[0].describe(s) == "A Burgundy supports Yorkshire -> Belgium (via convoy)"
+    assert sup[0].to_api()["convoyPath"] == [gmap.find("Yorkshire"), gmap.find("North Sea")]
+    assert not any(o.type == "Support move" and o.frm == gmap.find("Yorkshire") and o.to == gmap.find("Belgium")
+                   for o in unit_options(s, nth))
+    # with England's fleet carrying it instead, the fleet in the North Sea isn't needed and Burgundy still supports
+    s = make_state(gmap, game_json, "France", units=[
+        ("France", "Army", "Burgundy"), ("England", "Fleet", "North Sea"), ("England", "Army", "Yorkshire")])
+    sup = [o for o in unit_options(s, s.my_units[0]) if o.type == "Support move" and o.frm == gmap.find("Yorkshire")]
+    assert [gmap.name(o.to) for o in sup] == ["Belgium"]
+
+
 def test_retreat_options_exclude_attacker_origin_and_standoffs(gmap, game_json):
     occupied = {"terrID": gmap.find("Burgundy"), "ownerCountryID": 2, "unitID": 1001, "retreatingUnitID": 1000,
                 "standoff": False, "occupiedFromTerrID": gmap.find("Munich")}
