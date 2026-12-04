@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from conftest import COUNTRIES, make_state
 
 from diplobot.bot import DiploBot
-from diplobot.coach import Coach, _last_turn, _messages, _saved_orders
+from diplobot.coach import Coach, _last_turn, _messages, _saved_orders, _say
 from diplobot.config import BotConfig, Config
 from diplobot.loader import LoadedGame
 from diplobot.personas import resolve
@@ -43,7 +43,10 @@ def test_it_sees_the_orders_the_player_has_saved(gmap, game_json):
               "unitType": "Army"}]
     status, saved = _saved_orders(_game(gmap, game_json, slots, ["Saved"]))
     assert status == "some saved, not yet marked ready"
-    assert saved == ["F Edinburgh -> North Sea", "F London: no order yet", "A Liverpool holds"]
+    s = _game(gmap, game_json, slots, ["Saved"]).state
+    assert [_say(s, o, False) for o in saved] == ["F Edinburgh -> North Sea", "F London: no order yet",
+                                                  "A Liverpool holds"]
+    assert [_say(s, o, True) for o in saved] == ["F Edi -> NTH", "F Lon: no order yet", "A Lvp holds"]
     assert _saved_orders(_game(gmap, game_json, slots, []))[0].startswith("none saved yet")
     assert _saved_orders(_game(gmap, game_json, slots, ["Saved", "Completed", "Ready"]))[0] == "saved and marked ready"
 
@@ -64,7 +67,8 @@ def test_it_sees_messages_and_last_turn(gmap, game_json):
              "fromTerrID": None, "viaConvoy": False, "success": False, "dislodged": False}]},
         {"turn": 1, "phase": "Diplomacy", "turnText": "Autumn, 1901", "orders": []}]}
     s = make_state(gmap, game_json, "England", history=history)
-    assert _last_turn(s) == ("Spring, 1901", {"France": ["F Brest -> Picardy (failed)"]})
+    when, last = _last_turn(s)
+    assert when == "Spring, 1901" and [(o.describe(s, True), r) for o, r in last["France"]] == [("F Bre -> Pic", " (failed)")]
 
 
 class FakeLLM:
@@ -73,7 +77,7 @@ class FakeLLM:
 
     def chat(self, messages, **kw):
         self.prompts.append(messages)
-        return "Move F Edi - NTH."
+        return "Move F Edinburgh - North Sea."
 
 
 def test_asking_briefs_the_model_and_remembers_the_conversation(gmap, game_json, tmp_path, monkeypatch):
@@ -87,16 +91,17 @@ def test_asking_briefs_the_model_and_remembers_the_conversation(gmap, game_json,
     monkeypatch.setattr("diplobot.coach.load_game", lambda client, game_id, **kw: lg)
     llm = FakeLLM()
     coach = Coach(cfg, cfg.coaches[0], llm, None)
-    r = coach.ask(lg.state.game_id, "What now?")
-    assert r["answer"] == "Move F Edi - NTH."
+    r = coach.ask(lg.state.game_id, "What now? edi-nth?")
+    assert r["answer"] == "Move F Edi - NTH."           # written as players write, like the bots' messages
+    assert r["view"]["saved"] == ["F Edi -> NTH"]
     system, prompt = llm.prompts[0][0]["content"], llm.prompts[0][1]["content"]
     assert "coaching the person who plays England" in system
     assert "F Edinburgh -> North Sea" in prompt and "Keep out of the Channel" in prompt
     assert "policy network's orders for their units" in prompt and "France:" in prompt   # suggestion, prediction
-    assert prompt.endswith("They ask: What now?")
+    assert prompt.endswith("They ask: What now? edi (Edinburgh)-nth (North Sea)?")   # spelt out for the model
     # the planner's suggestion is the bots' own planner, from England's side
     assert r["view"]["suggested"] and r["view"]["predicted"]["France"]
     # remembered in the coach's memory file, and shown to the model next time
     coach.ask(lg.state.game_id, "And then?")
-    assert "You: What now?\n\nCoach: Move F Edi - NTH." in llm.prompts[1][1]["content"]
+    assert "Coach: Move F Edi (Edinburgh) - NTH (North Sea)." in llm.prompts[1][1]["content"]
     assert [c["from"] for c in coach.forget(lg.state.game_id)["conversation"]] == []

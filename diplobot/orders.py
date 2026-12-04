@@ -43,8 +43,9 @@ class Order:
             body["convoyPath"] = list(self.convoy_path)
         return body
 
-    def describe(self, state: GameState) -> str:
-        n = state.map.name
+    def describe(self, state: GameState, short: bool = False) -> str:
+        """The order in words: "A Paris -> Burgundy", or with `short` as players write it, "A Par -> Bur"."""
+        n = state.map.abbreviation if short else state.map.name
         u = "A" if self.unit_type == "Army" else "F"
         if self.type == "Hold":
             return f"{u} {n(self.terr)} holds"
