@@ -4,7 +4,10 @@ from __future__ import annotations
 import json
 import logging
 import random
+import threading
 import time
+import zlib
+from contextlib import nullcontext
 from pathlib import Path
 
 from .api import WebDipClient, WebDipError
@@ -25,8 +28,9 @@ PRIVATE_PRESS = ("Regular", "RulebookPress")
 
 class DiploBot:
     def __init__(self, cfg: Config, account: BotConfig, llm: LLM | None, only_games: set[int] | None = None,
-                 policy: PolicyClient | None = None):
+                 policy: PolicyClient | None = None, gate: threading.Semaphore | None = None):
         self.cfg = cfg
+        self.gate = gate        # shared by the bots: how many may work on a game at once (see run_bots)
         self.only_games = only_games
         self.account = account
         self.llm = llm
@@ -70,7 +74,8 @@ class DiploBot:
 
     def _play_safely(self, game_id: int) -> None:
         try:
-            self.play_game(game_id)
+            with self.gate or nullcontext():
+                self.play_game(game_id)
         except LLMError as exc:
             self.log.error("Game %s: the language model could not read a message, so it was left unanswered and no "
                            "orders were submitted (will try again next poll): %s", game_id, exc)
@@ -110,7 +115,8 @@ class DiploBot:
             self.log.info("%s new phase", tag)
 
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
-        plan_seed = hash((game_id, s.me, phase_key))
+        # the same in every process (unlike hash() of a str), so a restart mid-phase plans what it planned before
+        plan_seed = zlib.crc32(f"{game_id}-{s.me}-{phase_key}".encode())
         nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
                           rng=random.Random(plan_seed), plan_seed=plan_seed,
                           plan_with=lambda r: self._plan(s, r, plan_seed))
@@ -229,7 +235,10 @@ class DiploBot:
             if repeat:
                 self.log.info("%s    (same message as before; not answering again)", tag)
                 continue
-            if mem.sent_this_phase.get(str(sender), 0) >= self.cfg.max_replies_per_phase:
+            # an obedient bot only ever answers, and whatever it was asked is already agreed above: it always
+            # confirms, so a player is never left guessing whether an order was taken
+            if not nego.persona.obedient and \
+                    mem.sent_this_phase.get(str(sender), 0) >= self.cfg.max_replies_per_phase:
                 self.log.info("%s    (reply limit reached for %s this phase)", tag, name)
                 continue
             reply = nego.compose_reply(sender, text, decisions, settled)
@@ -363,10 +372,11 @@ def _same(o: Order, r: dict) -> bool:
 
 
 def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> None:
-    llm = None
+    def make_llm() -> LLM:
+        return LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
+
     if cfg.llm.enabled:
-        llm = LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
-        if llm.available():
+        if make_llm().available():
             log.info("Using language model %s at %s", cfg.llm.model, cfg.llm.base_url)
         else:
             log.error("Language model at %s is not reachable; messages go unanswered (and orders unsubmitted in "
@@ -374,16 +384,14 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
     else:
         log.warning("No language model: fine for no-press games, but a game where a player writes to a bot stops "
                     "with an error until [llm] is enabled")
-    policy = None
     policy_bots = [b.name for b in cfg.bots if b.resolved_planner(cfg.planner) == "policy"]
     if policy_bots:
         if not cfg.policy.url:
             raise SystemExit(f"{', '.join(policy_bots)} use the policy planner, but [policy] url is not set "
                              "(or set planner = \"heuristic\")")
-        policy = PolicyClient(cfg.policy.url, timeout=cfg.policy.timeout)
         model = None
         for _ in range(cfg.policy.startup_wait_seconds):
-            model = policy.health()
+            model = PolicyClient(cfg.policy.url, timeout=cfg.policy.timeout).health()
             if model:
                 break
             time.sleep(1)
@@ -393,20 +401,48 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
     heuristic_bots = [b.name for b in cfg.bots if b.name not in policy_bots]
     if heuristic_bots:
         log.info("The heuristic planner chooses orders for %s", ", ".join(heuristic_bots))
-    bots = [DiploBot(cfg, acct, llm, only_games, policy) for acct in cfg.bots]
+    # each bot its own connections to the model and the policy service, as they run on threads of their own
+    bots = [DiploBot(cfg, acct, make_llm() if cfg.llm.enabled else None, only_games,
+                     PolicyClient(cfg.policy.url, timeout=cfg.policy.timeout) if policy_bots else None)
+            for acct in cfg.bots]
     if not bots:
         raise SystemExit("No bots configured: add [[bots]] entries with API keys to the config file")
-    log.info("Running %d bot(s) against %s: %s", len(bots), cfg.server_url, ", ".join(b.account.name for b in bots))
+    log.info("Running %d bot(s) against %s, %d at a time: %s", len(bots), cfg.server_url, cfg.parallel_bots,
+             ", ".join(b.account.name for b in bots))
+    run_bots(bots, cfg, once)
+
+
+def run_bots(bots: list[DiploBot], cfg: Config, once: bool = False) -> None:
+    """Every bot polls on a thread of its own, so one busy with the language model doesn't hold up the others; at
+    most cfg.parallel_bots of them work on a game at once (match the model server's parallel requests, e.g.
+    OLLAMA_NUM_PARALLEL: any more would only queue there)."""
+    gate = threading.BoundedSemaphore(max(1, cfg.parallel_bots))
+    for b in bots:
+        b.gate = gate
+    threads = [threading.Thread(target=_bot_loop, args=(b, cfg, once), name=b.account.name, daemon=True)
+               for b in bots]
+    for t in threads:
+        t.start()
+    for t in threads:
+        while t.is_alive():
+            t.join(timeout=1.0)     # in steps, so Ctrl-C still reaches the main thread
+
+
+def _bot_loop(bot: DiploBot, cfg: Config, once: bool) -> None:
     while True:
         start = time.monotonic()
-        for b in bots:
-            b.poll_once()
+        try:
+            bot.poll_once()
+        except Exception:  # noqa: BLE001 - a bot keeps playing whatever happens
+            bot.log.exception("Poll failed")
         if once:
-            break
+            return
         if time.monotonic() - start >= cfg.poll_seconds:
             time.sleep(1.0)
-        # until the next poll, keep an eye out for the humans readying up, so the bots can follow at once
+        # until the next poll, keep an eye out for the humans readying up, so the bot can follow at once
         while (left := cfg.poll_seconds - (time.monotonic() - start)) > 0:
             time.sleep(min(left, cfg.ready_check_seconds))
-            for b in bots:
-                b.check_humans_ready()
+            try:
+                bot.check_humans_ready()
+            except Exception:  # noqa: BLE001
+                bot.log.exception("Checking whether the humans are ready failed")

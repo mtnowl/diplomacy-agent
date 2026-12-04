@@ -86,6 +86,7 @@ class Config:
     ready_check_seconds: float = 2.0       # between polls, how often to check whether the humans are all ready
     max_replies_per_phase: int = 4         # per correspondent, so a bot doesn't flood a player
     max_openers_per_phase: int = 3         # conversations a bot starts in a movement phase
+    parallel_bots: int = 4                 # bots working on a game at once (the model server's parallel requests)
     planner: str = "policy"                # how bots choose orders: "policy" (the network) or "heuristic"
     keys_file: Path = Path(DEFAULT_KEYS_FILE)
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -116,7 +117,7 @@ class Config:
 
         cfg = cls(files=files, keys_file=keys_file)
         for key in ("server_url", "poll_seconds", "negotiation_seconds", "ready_check_seconds",
-                    "max_replies_per_phase", "max_openers_per_phase", "planner"):
+                    "max_replies_per_phase", "max_openers_per_phase", "parallel_bots", "planner"):
             if key in data:
                 setattr(cfg, key, type(getattr(cfg, key))(data[key]))
         if "data_dir" in data:

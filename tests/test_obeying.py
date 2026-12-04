@@ -200,28 +200,27 @@ def test_promises_keep_the_players_words(gmap, game_json, tmp_path):
         'Russia asked for hold by our unit in Venice ("hold ven"): we have no unit there']
 
 
-def test_orders_the_message_does_not_ask_for_are_ignored(gmap, game_json):
-    """S1901: England wrote "don't go to eng"; the model read it as holds for all three French units, and France
-    agreed to hold Brest, Paris and Marseilles."""
+def test_a_keep_out_is_kept(gmap, game_json):
+    """S1901: England wrote "don't go to eng". The prompt tells the model that is a keep-out, not orders to hold."""
     s = make_state(gmap, game_json, "France", units=[
         ("France", "Fleet", "Brest"), ("France", "Army", "Paris"), ("France", "Army", "Marseilles"),
         ("England", "Fleet", "London")])
-    holds = [order("Brest", "hold"), order("Paris", "hold"), order("Marseilles", "hold")]
-    d, plans, _ = obey(s, "don't go to eng", said(*holds), sender=ENGLAND)
-    assert [x.proposal.type for x in d] == ["other"]
-    # with the keep-out read as well, that is what the bot agrees to
-    d, plans, _ = obey(s, "don't go to eng", said(*holds, {"type": "dmz", "territories": ["English Channel"]}),
+    d, plans, _ = obey(s, "don't go to eng", said({"type": "dmz", "territories": ["English Channel"]}),
                        sender=ENGLAND)
     assert [(x.proposal.type, [gmap.name(t) for t in x.proposal.territories], x.accepted) for x in d] == [
         ("dmz", ["English Channel"], True)]
     assert not any("English Channel" in o for p in plans for o in p.values())
-    # orders the message does point at still count: by the unit, its destination, or all of them
-    for text, kept in (("go to burgundy", ["Paris"]), ("par h", ["Paris"]), ("hold everything", ["Brest", "Paris"]),
-                       ("the rest hold", ["Brest", "Paris"])):
-        paris = order("Paris", "move", to="Burgundy") if "burgundy" in text else order("Paris", "hold")
-        interp = Negotiator(said(paris, order("Brest", "hold")), s, GameMemory(game_id=1, country=s.me),
-                            persona="obedient").interpret(ENGLAND, text)
-        assert sorted(gmap.name(p.unit) for p in interp.proposals) == sorted(kept), text
+
+
+def test_an_order_read_from_the_conversation_counts(gmap, game_json):
+    """A correction names no unit ("I said move out, not hold"): the model reads which one from the conversation, and
+    that reading stands, though the message itself mentions no territory."""
+    s = make_state(gmap, game_json, "France", units=[
+        ("France", "Fleet", "Brest"), ("France", "Army", "Paris"), ("France", "Army", "Marseilles")])
+    d, plans, _ = obey(s, "I said move out, not hold", said(order("Paris", "leave")), sender=ENGLAND)
+    assert [(x.proposal.type, x.proposal.action, gmap.name(x.proposal.unit), x.accepted) for x in d] == [
+        ("order", "leave", "Paris", True)]
+    assert all(p["Paris"].startswith("A Paris -> ") for p in plans), plans[0]
 
 
 def test_the_model_reading_is_the_only_one(gmap, game_json):

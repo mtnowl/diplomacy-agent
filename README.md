@@ -60,9 +60,9 @@ keeps agreements, and remembers who betrayed it.
   isn't strong: in six no-press test games of one network-driven country against six heuristic ones, the network
   won five outright and was tied for the most centres when the sixth stalled).
 - **Orders from players.** Orders written out in a message (*"rum-bud, tri s rum-bud"*, *"move Paris to Picardy"*,
-  *"hold bla"*, *"move out of Denmark"*, *"get out of the Balkans"*, *"nth convoys lon-bel"*) are read exactly,
-  without the model; the model, which sees the board and the recent conversation, reads the rest (*"all of them"*,
-  *"I said move out, not hold"*). An agreed order is given exactly as promised: nothing later in planning may change
+  *"hold bla"*, *"move out of Denmark"*, *"get out of the Balkans"*, *"nth convoys lon-bel"*) are read by the model,
+  which sees the board and the recent conversation, so replies that only make sense in context work too (*"all of
+  them"*, *"I said move out, not hold"*). An agreed order is given exactly as promised: nothing later in planning may change
   it, the reply ends with the orders as they will be entered, and a broken promise is logged as a warning.
 - **Goals from players.** Vaguer instructions (*"attack Italy only"*, *"go after Turkey"*, *"leave Austria alone"*,
   *"take Belgium"*, *"defend Munich"*, *"never mind Italy"*) become standing goals that weigh the planner's choices
@@ -185,12 +185,15 @@ The main knobs:
 - `negotiation_seconds`: how long bots talk before readying their movement orders (orders are saved from the
   first poll, so nothing is missed if the deadline comes first). Once every human player is ready the bots ready up
   straight away; `ready_check_seconds` is how often they look for that between polls.
-- `max_replies_per_phase` / `max_openers_per_phase`: message limits, so bots don't flood you. Bots also never repeat
+- `max_replies_per_phase` / `max_openers_per_phase`: message limits, so bots don't flood you (obedient bots, which
+  only answer, reply to every message). Bots also never repeat
   an offer: each proposes peace to you once (again only after an agreed peace lapses), and after the first spring a
   bot only starts a conversation to offer peace or an alliance, never just to suggest a demilitarised zone.
+- `parallel_bots`: every bot runs on its own, so one busy with the model doesn't hold up the others, and this many
+  (4) can work on a game at once. Match it to the model server's parallel requests: compose.yml starts Ollama with
+  `OLLAMA_NUM_PARALLEL=4`.
 - `[llm]`: model server and model. The model reads every message: a message it can't read is left unanswered and
-  read again next poll, with no orders submitted for that game meanwhile. The model's orders for units a message never
-  mentions are ignored. `enabled = false` or `--no-llm` is only for no-press games: without a model, bots can't read
+  read again next poll, with no orders submitted for that game meanwhile. `enabled = false` or `--no-llm` is only for no-press games: without a model, bots can't read
   messages. `tools/eval_reading.py` measures how well the configured model reads terse messages (run it in the
   bots container: `docker compose exec -T bots python tools/eval_reading.py`).
 - `planner`: how bots choose orders, `"policy"` (the default: the policy network) or `"heuristic"`; a `[[bots]]`

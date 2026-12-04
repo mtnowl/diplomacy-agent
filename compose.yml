@@ -65,6 +65,9 @@ services:
     image: "ollama/ollama"
     restart: unless-stopped
     attach: false   # very chatty; docker compose logs ollama
+    environment:
+      # answer up to 4 requests at once (tools/eval_reading.py --jobs); one at a time is Ollama's default on a CPU
+      OLLAMA_NUM_PARALLEL: "4"
     volumes:
       - "ollama:/root/.ollama"
 
