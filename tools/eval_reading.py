@@ -3,7 +3,7 @@
 Runs each message through the bot's reader against the configured model and scores it against the expected
 reading. Run it where the model is reachable, e.g. in the bots container:
 
-    docker compose exec -T bots python tools/eval_reading.py [--runs 3] [--only SUBSTRING] [-v]
+    docker compose exec -T bots python tools/eval_reading.py [--runs 3] [--jobs 4] [--only SUBSTRING] [-v]
 
 Only orders (supports included), keep-out (dmz) proposals and standing goals are scored; peace, questions and the like
 are ignored.
@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -151,51 +152,61 @@ def readings(gmap, interp) -> set:
     return out
 
 
+def read_case(case, runs: int, cfg: Config, gmap, game_json) -> tuple[int, list[str]]:
+    """Read one message `runs` times; returns (right readings, lines to print)."""
+    country, sender, units, text, expected, *maybe = case
+    history = []
+    if isinstance(text, list):
+        history, text = text[:-1], text[-1]
+    llm = LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
+    s = board(gmap, game_json, country, units)
+    want = {tuple(x) for x in expected}
+    allowed = want | {tuple(x) for x in (maybe[0] if maybe else [])}
+    got_right, wrong = 0, []
+    for _ in range(runs):
+        raw = Recording(llm)
+        mem = GameMemory(game_id=1, country=s.me)
+        for who, said in history:
+            mem.add_message(COUNTRIES[sender], who, said, s.turn)
+        nego = Negotiator(raw, s, mem, persona="obedient")
+        try:
+            got = readings(gmap, nego.interpret(COUNTRIES[sender], text))
+        except LLMError as exc:
+            got = {("error", str(exc)[:60])}
+        if want <= got <= allowed:
+            got_right += 1
+        else:
+            wrong.append((got, raw.last))
+    lines = [f"{got_right}/{runs}  {country:<7} <- {sender:<7} {text}"]
+    if wrong:
+        lines.append(f"        want {sorted(want)}")
+        for got, raw in wrong:
+            lines.append(f"        got  {sorted(got, key=str)}")
+            lines.append(f"        model said {json.dumps(raw.get('proposals') if isinstance(raw, dict) else raw)}")
+    return got_right, lines
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--runs", type=int, default=3, help="readings per message (the model samples)")
+    ap.add_argument("--runs", type=int, default=1, help="readings per message (the model samples)")
+    ap.add_argument("--jobs", type=int, default=4,
+                    help="messages read at once (match the model server's parallel requests, e.g. OLLAMA_NUM_PARALLEL)")
     ap.add_argument("--only", default="", help="only messages containing this text")
     ap.add_argument("-v", "--verbose", action="store_true", help="show every wrong reading")
     args = ap.parse_args()
     cfg = Config.load()
-    llm = LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
     gmap = GameMap(json.loads((FIX / "classic_variant.json").read_text()))
     game_json = json.loads((FIX / "s1901_game.json").read_text())
-    print(f"model {cfg.llm.model} at {cfg.llm.base_url}, {args.runs} run(s) per message")
-    right = total = 0
+    cases = [c for c in CASES if args.only in (c[3][-1] if isinstance(c[3], list) else c[3])]
+    print(f"model {cfg.llm.model} at {cfg.llm.base_url}, {len(cases)} message(s), {args.runs} run(s) each, "
+          f"{args.jobs} at a time", flush=True)
+    right = 0
     started = time.monotonic()
-    for country, sender, units, text, expected, *maybe in CASES:
-        history = []
-        if isinstance(text, list):
-            history, text = text[:-1], text[-1]
-        if args.only and args.only not in text:
-            continue
-        s = board(gmap, game_json, country, units)
-        want = {tuple(x) for x in expected}
-        allowed = want | {tuple(x) for x in (maybe[0] if maybe else [])}
-        got_right, wrong = 0, []
-        for _ in range(args.runs):
-            raw = Recording(llm)
-            mem = GameMemory(game_id=1, country=s.me)
-            for who, said in history:
-                mem.add_message(COUNTRIES[sender], who, said, s.turn)
-            nego = Negotiator(raw, s, mem, persona="obedient")
-            try:
-                got = readings(gmap, nego.interpret(COUNTRIES[sender], text))
-            except LLMError as exc:
-                got = {("error", str(exc)[:60])}
-            if want <= got <= allowed:
-                got_right += 1
-            else:
-                wrong.append((got, raw.last))
-        right += got_right
-        total += args.runs
-        print(f"{got_right}/{args.runs}  {country:<7} <- {sender:<7} {text}")
-        if wrong and args.verbose:
-            print(f"        want {sorted(want)}")
-            for got, raw in wrong:
-                print(f"        got  {sorted(got, key=str)}")
-                print(f"        model said {json.dumps(raw.get('proposals') if isinstance(raw, dict) else raw)}")
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for got_right, lines in pool.map(lambda c: read_case(c, args.runs, cfg, gmap, game_json), cases):
+            right += got_right
+            print("\n".join(lines if args.verbose else lines[:1]), flush=True)
+    total = len(cases) * args.runs
     print(f"\n{right}/{total} readings right ({100 * right / max(total, 1):.0f}%) "
           f"in {time.monotonic() - started:.0f}s")
 
