@@ -1,0 +1,19 @@
+# England talks with Claude Haiku at low effort through Claude Code (your Claude subscription), whichever bot
+# account plays it; the other countries keep [llm] from diplobot.toml. Layer it on the usual settings:
+#
+#   python -m diplobot run -c diplobot.toml -c configs/claude-england.toml --game N
+#
+# Claude Code must be installed and logged in (`claude auth login`). How well Haiku reads orders:
+#
+#   .venv/bin/python tools/eval_reading.py -c diplobot.toml -c configs/claude-england.toml --llm haiku
+#
+# For one bot account instead of a country, drop [country_llm] and give its [[bots]] entry llm = "haiku" (the
+# [[bots]] list replaces diplobot.toml's, so copy them all).
+
+[llms.haiku]
+provider = "claude-code"
+model = "haiku"
+effort = "low"
+
+[country_llm]
+England = "haiku"

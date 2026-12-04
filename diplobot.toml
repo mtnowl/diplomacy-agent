@@ -44,6 +44,20 @@ model = "qwen2.5:7b"
 temperature = 0.7
 timeout = 180
 
+# Other models, by name, for some bots or countries: each [llms.NAME] starts from [llm] and changes what it sets.
+# provider = "claude-code" runs the `claude` command line, so it uses what Claude Code is logged in with (e.g. a
+# Claude subscription; ANTHROPIC_API_KEY is ignored): model is an alias (haiku, sonnet, opus) or a full model name,
+# effort is low, medium, high, xhigh or max. Then pick it per bot (llm = "NAME" in [[bots]]) or per country,
+# whichever bot account plays it ([country_llm]; that wins over the bot's). configs/claude-england.toml has one.
+#
+#   [llms.haiku]
+#   provider = "claude-code"
+#   model = "haiku"
+#   effort = "low"
+#
+#   [country_llm]
+#   England = "haiku"      # or "Eng"
+
 [policy]
 # The policy network that chooses orders for bots whose planner is "policy" (compose.yml's `policy` service;
 # `docker compose up -d policy` serves it on localhost:8765). DIPLOBOT_POLICY_URL overrides it.
@@ -56,6 +70,7 @@ timeout = 10
 # persona: a preset name ("obedient": does whatever a human player asks, as far as the rules allow), or a sentence
 # describing the bot's voice, which negotiates the standard way. `voice` overrides a preset's voice.
 # planner = "heuristic" (or "policy") overrides the top-level planner for one bot.
+# llm = "NAME" has the bot read and write with [llms.NAME] instead of [llm] (unless [country_llm] names its country).
 # botgamecreate.php ("Create a new game against bots") seats bot accounts named dipgpt*, so list every one of them.
 
 [[bots]]

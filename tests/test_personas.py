@@ -88,7 +88,7 @@ class FakeClient:
 
 
 def _bot(persona="obedient"):
-    bot = DiploBot(Config(), BotConfig("dipgpt1", "key", persona=persona, planner="heuristic"), llm=None)
+    bot = DiploBot(Config(), BotConfig("dipgpt1", "key", persona=persona, planner="heuristic"), llms=None)
     bot.client = FakeClient()
     return bot
 
@@ -249,7 +249,7 @@ def test_a_message_the_model_cannot_read_is_read_again_next_poll(gmap, game_json
     s.members[GERMANY].is_bot = False
     mem = GameMemory(game_id=1, country=FRANCE)
     bot = DiploBot(Config(data_dir=tmp_path),
-                   BotConfig("dipgpt1", "key", persona="obedient", planner="heuristic"), llm=None)
+                   BotConfig("dipgpt1", "key", persona="obedient", planner="heuristic"), llms=None)
     bot.client = FakeClient()
 
     class Flaky:

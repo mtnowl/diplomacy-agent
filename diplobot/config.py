@@ -21,6 +21,8 @@ from pathlib import Path
 from .personas import Persona, resolve
 
 PLANNERS = ("policy", "heuristic")
+PROVIDERS = ("openai", "claude-code")
+EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 DEFAULT_FILES = ("diplobot.toml", "diplobot.local.toml")
 DEFAULT_KEYS_FILE = "keys.toml"
 
@@ -38,11 +40,31 @@ DEFAULT_PERSONAS = [
 @dataclass
 class LLMConfig:
     enabled: bool = True
+    provider: str = "openai"     # "openai": an OpenAI-compatible server at base_url; "claude-code": the `claude` CLI
     base_url: str = "http://localhost:11434/v1"
-    model: str = "qwen2.5:7b"
+    model: str = "qwen2.5:7b"    # for claude-code: an alias (haiku, sonnet, opus) or a full model name
     api_key: str = ""
     temperature: float = 0.7
     timeout: float = 180.0
+    effort: str = ""             # claude-code only: low, medium, high, xhigh or max; empty: Claude Code's default
+
+LLM_KEYS = ("provider", "base_url", "model", "api_key", "temperature", "timeout", "effort")
+
+
+def _llm_settings(table: dict, start: LLMConfig, where: str) -> LLMConfig:
+    out = LLMConfig(**vars(start))
+    for key in LLM_KEYS:
+        if key in table:
+            setattr(out, key, type(getattr(out, key))(table[key]))
+    if out.provider == "claude-code" and "model" not in table and start.provider != "claude-code":
+        out.model = "haiku"
+    if out.provider not in PROVIDERS:
+        raise ValueError(f"{where} provider must be one of {', '.join(PROVIDERS)}, not {out.provider!r}")
+    if out.effort not in EFFORTS:
+        raise ValueError(f"{where} effort must be one of {', '.join(EFFORTS[1:])}, not {out.effort!r}")
+    if out.effort and out.provider != "claude-code":
+        raise ValueError(f"{where} effort only applies to provider = \"claude-code\"")
+    return out
 
 
 @dataclass
@@ -61,6 +83,7 @@ class BotConfig:
     persona: str = ""       # a preset name (see personas.py, e.g. "obedient") or a sentence describing the voice
     voice: str = ""         # optional: overrides a preset's default voice
     planner: str = ""       # "policy" or "heuristic"; empty: the config's top-level `planner`
+    llm: str = ""           # a model from [llms.NAME]; empty: [llm]. [country_llm] wins over this
 
     def resolved_planner(self, default: str) -> str:
         return self.planner or default
@@ -90,6 +113,8 @@ class Config:
     planner: str = "policy"                # how bots choose orders: "policy" (the network) or "heuristic"
     keys_file: Path = Path(DEFAULT_KEYS_FILE)
     llm: LLMConfig = field(default_factory=LLMConfig)
+    llms: dict[str, LLMConfig] = field(default_factory=dict)   # other models, by name: [llms.NAME]
+    country_llm: dict[str, str] = field(default_factory=dict)  # country (name or "Eng") -> a name in llms
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     bots: list[BotConfig] = field(default_factory=list)
     tester: TesterConfig = field(default_factory=TesterConfig)
@@ -123,9 +148,19 @@ class Config:
         if "data_dir" in data:
             cfg.data_dir = Path(data["data_dir"])
         llm = data.get("llm", {})
-        for key in ("enabled", "base_url", "model", "api_key", "temperature", "timeout"):
-            if key in llm:
-                setattr(cfg.llm, key, llm[key])
+        # environment overrides for [llm], handy for one-off runs (an empty value changes nothing)
+        env = {k: v for k, v in os.environ.items() if v}
+        llm = {**llm, **{k: env[e] for k, e in (("base_url", "DIPLOBOT_LLM_URL"), ("model", "DIPLOBOT_LLM_MODEL"),
+                                                ("api_key", "DIPLOBOT_LLM_API_KEY")) if e in env}}
+        cfg.llm = _llm_settings(llm, cfg.llm, "[llm]")
+        cfg.llm.enabled = bool(llm.get("enabled", True)) and not env.get("DIPLOBOT_NO_LLM")
+        for name, table in data.get("llms", {}).items():
+            # each starts from [llm] and changes what it names
+            cfg.llms[name] = _llm_settings(table, cfg.llm, f"[llms.{name}]")
+        cfg.country_llm = {str(k): str(v) for k, v in data.get("country_llm", {}).items()}
+        for country, name in cfg.country_llm.items():
+            if name not in cfg.llms:
+                raise ValueError(f"[country_llm] {country} = {name!r}, but there is no [llms.{name}]")
         policy = data.get("policy", {})
         for key in ("url", "samples", "temperature", "timeout", "startup_wait_seconds"):
             if key in policy:
@@ -135,24 +170,37 @@ class Config:
             if planner not in ("", *PLANNERS):
                 raise ValueError(f"bots[{i}].planner must be \"policy\" or \"heuristic\", not {planner!r}")
             name = b.get("name", f"bot{i + 1}")
+            if b.get("llm") and b["llm"] not in cfg.llms:
+                raise ValueError(f"bots[{i}] ({name}) has llm = {b['llm']!r}, but there is no [llms.{b['llm']}]")
             cfg.bots.append(BotConfig(name=name, api_key=b.get("api_key") or keys.get(name, ""),
                                       persona=b.get("persona") or DEFAULT_PERSONAS[i % len(DEFAULT_PERSONAS)],
-                                      voice=b.get("voice", ""), planner=planner))
+                                      voice=b.get("voice", ""), planner=planner, llm=b.get("llm", "")))
         t = data.get("tester", {})
         cfg.tester = TesterConfig(name=t.get("name", ""), api_key=t.get("api_key") or keys.get(t.get("name", ""), ""))
-        # environment overrides, handy for one-off runs (an empty value changes nothing)
-        env = {k: v for k, v in os.environ.items() if v}
         cfg.server_url = env.get("DIPLOBOT_SERVER_URL", cfg.server_url)
-        cfg.llm.base_url = env.get("DIPLOBOT_LLM_URL", cfg.llm.base_url)
-        cfg.llm.model = env.get("DIPLOBOT_LLM_MODEL", cfg.llm.model)
-        cfg.llm.api_key = env.get("DIPLOBOT_LLM_API_KEY", cfg.llm.api_key)
         cfg.policy.url = env.get("DIPLOBOT_POLICY_URL", cfg.policy.url)
-        if env.get("DIPLOBOT_NO_LLM"):
-            cfg.llm.enabled = False
         cfg.planner = env.get("DIPLOBOT_PLANNER", cfg.planner)
         if cfg.planner not in PLANNERS:
             raise ValueError(f"planner must be \"policy\" or \"heuristic\", not {cfg.planner!r}")
         return cfg
+
+    def llm_settings(self, name: str) -> LLMConfig:
+        """The settings of a model by name: "" for [llm], otherwise [llms.NAME]."""
+        return self.llms[name] if name else self.llm
+
+    def llm_names_in_use(self) -> list[str]:
+        return sorted({""} | {b.llm for b in self.bots} | set(self.country_llm.values()))
+
+    def llm_for(self, bot: BotConfig, country: int, gmap) -> str:
+        """Which model (a name for llm_settings) the bot uses where it plays this country: the country's in
+        [country_llm] if it has one, otherwise the bot's own."""
+        for key, name in self.country_llm.items():
+            cid = gmap.country_id(key)
+            if cid is None:
+                raise ValueError(f"[country_llm] {key!r} is not a country on this game's map")
+            if cid == country:
+                return name
+        return bot.llm
 
     def missing_keys(self) -> list[str]:
         return [b.name for b in self.bots if not b.api_key]

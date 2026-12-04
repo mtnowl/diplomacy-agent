@@ -196,6 +196,13 @@ The main knobs:
   read again next poll, with no orders submitted for that game meanwhile. `enabled = false` or `--no-llm` is only for no-press games: without a model, bots can't read
   messages. `tools/eval_reading.py` measures how well the configured model reads terse messages (run it in the
   bots container: `docker compose exec -T bots python tools/eval_reading.py`).
+- `[llms.NAME]`, `[country_llm]`: other models for some bots or countries. Each `[llms.NAME]` starts from `[llm]`;
+  `provider = "claude-code"` runs the `claude` command line, so it uses what Claude Code is logged in with (e.g. a
+  Claude subscription), with `model = "haiku"` (or sonnet, opus, a full name) and `effort = "low"` (to `max`). A
+  `[[bots]]` entry picks one with `llm = "NAME"`; `[country_llm]` picks one for a country (`England = "haiku"`, or
+  `Eng`), whichever account plays it, and wins over the bot's. `configs/claude-england.toml` gives England Haiku at
+  low effort. `claude` runs on the host, not in the bots container, so run `diplobot run` there (`docker compose
+  stop bots` first); `tools/eval_reading.py --llm NAME` measures that model.
 - `planner`: how bots choose orders, `"policy"` (the default: the policy network) or `"heuristic"`; a `[[bots]]`
   entry can set its own, e.g. to compare the two. `DIPLOBOT_PLANNER` overrides the default. `run` refuses to start
   if a policy bot has no service to talk to.
