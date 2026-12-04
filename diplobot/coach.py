@@ -50,11 +50,11 @@ class View:
     lg: LoadedGame
     mem: GameMemory
     status: str = ""                                    # the player's order status, in words
-    saved: list[str] = field(default_factory=list)      # the player's orders as the server holds them
-    suggested: list[str] = field(default_factory=list)  # the planner's orders for the player's units
-    goals: str = ""                                     # the goals a bot would pick in the player's place
-    predicted: dict[str, list[str]] = field(default_factory=dict)   # country -> the planner's guess at its orders
-    last_turn: dict[str, list[str]] = field(default_factory=dict)   # country -> last movement phase, with results
+    saved: list[Order] = field(default_factory=list)    # the player's orders as the server holds them (type "": none)
+    suggested: list[Order] = field(default_factory=list)    # the planner's orders for the player's units
+    rel: Relations | None = None                        # the goals a bot would pick in the player's place
+    predicted: dict[str, list[Order]] = field(default_factory=dict)     # country -> the planner's guess
+    last_turn: dict[str, list[tuple[Order, str]]] = field(default_factory=dict)  # country -> (order, result)
     last_turn_text: str = ""
     messages: list[str] = field(default_factory=list)   # private and public, oldest first
     ready: list[str] = field(default_factory=list)      # powers that have marked their orders ready
@@ -62,6 +62,16 @@ class View:
     @property
     def s(self):
         return self.lg.state
+
+    def orders(self, short: bool) -> dict:
+        """The orders in words: `short` as players write them ("F Edi -> NWG", for the page), otherwise with full
+        names (for the model, which reads those best, as with the bots)."""
+        s = self.s
+        say = lambda os_: [_say(s, o, short) for o in os_]     # noqa: E731
+        return {"saved": say(self.saved), "suggested": say(self.suggested),
+                "goals": _goals(s, self.rel, short) if self.rel else "",
+                "predicted": {c: say(os_) for c, os_ in self.predicted.items()},
+                "lastTurn": {c: [_say(s, o, short) + r for o, r in os_] for c, os_ in self.last_turn.items()}}
 
 
 class Coach:
@@ -111,15 +121,14 @@ class Coach:
             # the goals a bot would set itself here (a power to expand against, centres to go for), kept in the
             # coach's memory so they only change when a bot's would
             self.bot._review_goals(s, mem, rel, self.persona, f"[coach {self.name} #{game_id}]")
-            v.goals = _goals(s, rel)
-            v.suggested = [o.describe(s) for o in self.bot._plan(s, rel, seed).orders]
+            v.rel = rel
+            v.suggested = self.bot._plan(s, rel, seed).orders
             if s.phase == "Diplomacy":
                 for c in sorted(s.active_countries(), key=m.country_name):
                     if c == s.me or not s.units_of(c):
                         continue
                     theirs = replace(s, me=c, order_slots=[])     # the board from their side, with no deals
-                    v.predicted[m.country_name(c)] = [o.describe(s)
-                                                      for o in self.bot._plan(theirs, Relations(), seed).orders]
+                    v.predicted[m.country_name(c)] = self.bot._plan(theirs, Relations(), seed).orders
         return v
 
     def view_json(self, v: View) -> dict:
@@ -127,8 +136,8 @@ class Coach:
         return {
             "coach": self.name, "gameID": s.game_id, "name": v.lg.context.get("game", {}).get("name", ""),
             "country": m.country_name(s.me), "turnText": s.turn_text, "phase": s.phase,
-            "deadline": s.process_time, "status": v.status, "saved": v.saved, "suggested": v.suggested,
-            "goals": v.goals, "predicted": v.predicted, "lastTurnText": v.last_turn_text, "lastTurn": v.last_turn,
+            "deadline": s.process_time, "status": v.status, **v.orders(short=True),
+            "lastTurnText": v.last_turn_text,
             "ready": v.ready, "messages": len(v.messages),
             "centres": {m.country_name(c): s.sc_count(c) for c in sorted(s.members, key=lambda c: -s.sc_count(c))},
             "conversation": [{"from": c["from"], "text": c["text"], "turn": turn_label(c.get("turn"))}
@@ -151,6 +160,7 @@ class Coach:
                               temperature=0.5, max_tokens=900).strip()
             if not answer:
                 raise LLMError("the model gave an empty answer")
+            answer = s.map.abbreviate(answer)       # as the bots write to players: "A Par - Bur"
             v.mem.add_message(s.me, YOU, question, s.turn)
             v.mem.add_message(s.me, COACH, answer, s.turn)
             v.mem.save(self.bot.memory_path(game_id))
@@ -175,8 +185,9 @@ class Coach:
             f"give. The network plays without press: it knows nothing of the deals in the messages, so treat its "
             f"orders as a strong instinct to check against the diplomacy, not as the answer, and its predictions as "
             f"likely moves, not knowledge.\n"
-            f"Answer their question directly and concretely. Write orders in standard notation (A Par - Bur, "
-            f"F NTH S A Yor - Bel, A Mun H) and give the reasons: who can reach what, which moves bounce, which "
+            f"Answer their question directly and concretely. Write territories as the standard abbreviations "
+            f"Diplomacy players use (Par, Bur, Mun, StP, MAO, ENG, NTH, NWG) and orders in standard notation "
+            f"(A Par - Bur, F NTH S A Yor - Bel, A Mun H), and give the reasons: who can reach what, which moves bounce, which "
             f"supports can be cut, which centres are left open in autumn. When they ask about their orders, check "
             f"the saved ones for mistakes (a unit left without a useful order, an attack that only bounces, a "
             f"support that can't reach). Weigh the diplomacy: what each power has told them, whether the board "
@@ -198,9 +209,10 @@ class Coach:
             parts.append(f"Already marked ready: {', '.join(v.ready)}. Ready doesn't lock anything: a power can "
                          f"change its orders until the phase ends, and the bots keep reading messages and change "
                          f"their orders for deals they accept, so talking still matters this phase.")
-        if v.last_turn:
+        full = v.orders(short=False)
+        if full["lastTurn"]:
             parts.append(f"Last turn ({v.last_turn_text}), every power's orders and what happened:\n"
-                         + "\n".join(f"- {c}: {'; '.join(os_)}" for c, os_ in v.last_turn.items()))
+                         + "\n".join(f"- {c}: {'; '.join(os_)}" for c, os_ in full["lastTurn"].items()))
         if v.messages:
             shown = v.messages[-MESSAGES_SHOWN:]
             more = f" (the last {len(shown)} of {len(v.messages)})" if len(shown) < len(v.messages) else ""
@@ -208,18 +220,22 @@ class Coach:
                          f"{s.turn_text}:\n" + "\n".join(shown))
         else:
             parts.append("No messages have been sent to or by them.")
-        parts.append(f"Their orders: {v.status}" + (":\n" + "\n".join(f"- {o}" for o in v.saved) if v.saved else "."))
-        if v.suggested:
+        parts.append(f"Their orders: {v.status}"
+                     + (":\n" + "\n".join(f"- {o}" for o in full["saved"]) if full["saved"] else "."))
+        if full["suggested"]:
             parts.append("The policy network's orders for their units (steered towards: "
-                         f"{v.goals or 'nothing in particular'}):\n" + "\n".join(f"- {o}" for o in v.suggested))
-        if v.predicted:
+                         f"{full['goals'] or 'nothing in particular'}):\n"
+                         + "\n".join(f"- {o}" for o in full["suggested"]))
+        if full["predicted"]:
             parts.append("What the network expects the other powers to order this turn:\n"
-                         + "\n".join(f"- {c}: {'; '.join(os_)}" for c, os_ in v.predicted.items()))
-        convo = [f"{c['from']}: {c['text']}" for c in v.mem.conversation(s.me, CONVERSATION_TURNS)]
+                         + "\n".join(f"- {c}: {'; '.join(os_)}" for c, os_ in full["predicted"].items()))
+        # abbreviations spelt out for the model, as the bots read players' messages
+        convo = [f"{c['from']}: {m.expand_abbreviations(c['text'])}"
+                 for c in v.mem.conversation(s.me, CONVERSATION_TURNS)]
         if convo:
             parts.append("Your conversation with them so far (a message you drafted here has only been sent if it "
                          "is under Messages above):\n" + "\n\n".join(convo))
-        parts.append(f"They ask: {question}")
+        parts.append(f"They ask: {m.expand_abbreviations(question)}")
         return "\n\n".join(parts)
 
 
@@ -228,7 +244,7 @@ class CoachError(Exception):
 
 
 # ---------------------------------------------------------------------- what the player sees, in words
-def _saved_orders(lg: LoadedGame) -> tuple[str, list[str]]:
+def _saved_orders(lg: LoadedGame) -> tuple[str, list[Order]]:
     s = lg.state
     status = (lg.context.get("member") or {}).get("orderStatus") or []
     if not s.order_slots:
@@ -246,13 +262,19 @@ def _saved_orders(lg: LoadedGame) -> tuple[str, list[str]]:
         t = o.get("type")
         needs_to = t in ("Move", "Support hold", "Support move", "Convoy", "Retreat", "Build Army", "Build Fleet",
                          "Destroy")
-        unit = "A" if o.get("unitType") == "Army" else "F"
-        where = s.map.name(o["terrID"]) if o.get("terrID") else None
         if not t or (needs_to and not o.get("toTerrID")) or (t in ("Support move", "Convoy") and not o.get("fromTerrID")):
-            out.append(f"{unit} {where}: no order yet" if where else f"{t or 'order'}: not chosen yet")
-            continue
-        out.append(_order(o).describe(s))
+            out.append(Order("", terr=o.get("terrID"), unit_type=o.get("unitType")))   # not chosen yet
+        else:
+            out.append(_order(o))
     return words, out
+
+
+def _say(s, o: Order, short: bool) -> str:
+    if not o.type:
+        unit = "A" if o.unit_type == "Army" else "F"
+        where = (s.map.abbreviation if short else s.map.name)(o.terr) if o.terr else None
+        return f"{unit} {where}: no order yet" if where else "not chosen yet"
+    return o.describe(s, short)
 
 
 def _order(o: dict) -> Order:
@@ -262,21 +284,21 @@ def _order(o: dict) -> Order:
                  via_convoy=via is True or via == "Yes", unit_type=o.get("unitType"))
 
 
-def _last_turn(s) -> tuple[str, dict[str, list[str]]]:
+def _last_turn(s) -> tuple[str, dict[str, list[tuple[Order, str]]]]:
     last = s.last_movement_phase()
     if not last:
         return "", {}
-    out: dict[str, list[str]] = {}
+    out: dict[str, list[tuple[Order, str]]] = {}
     for o in last.get("orders") or []:
-        text = _order(o).describe(s)
+        result = ""
         t, ok = o.get("type"), o.get("success")
         if t == "Move":
-            text += " (succeeded)" if ok else " (failed)"
+            result += " (succeeded)" if ok else " (failed)"
         elif t in ("Support hold", "Support move", "Convoy") and not ok:
-            text += " (failed)"
+            result += " (failed)"
         if o.get("dislodged"):
-            text += " (dislodged)"
-        out.setdefault(s.map.country_name(o.get("countryID")), []).append(text)
+            result += " (dislodged)"
+        out.setdefault(s.map.country_name(o.get("countryID")), []).append((_order(o), result))
     return last.get("turnText") or turn_label(last.get("turn")), dict(sorted(out.items()))
 
 
@@ -295,13 +317,14 @@ def _messages(lg: LoadedGame) -> list[str]:
     return out
 
 
-def _goals(s, rel: Relations) -> str:
+def _goals(s, rel: Relations, short: bool) -> str:
     m = s.map
+    name = m.abbreviation if short else m.name
     bits = []
     if rel.target is not None:
         bits.append(f"expanding against {m.country_name(rel.target)}")
     if rel.aims:
-        bits.append("taking " + ", ".join(sorted(m.name(t) for t in rel.aims)))
+        bits.append("taking " + ", ".join(sorted(name(t) for t in rel.aims)))
     return "; ".join(bits)
 
 
