@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .api import WebDipClient, WebDipError
 from .config import BotConfig, Config
-from .llm import LLM, LLMError
+from .llm import LLMError, describe, make_llm
 from .loader import LoadedGame, clean_text, load_game
 from .memory import GameMemory, offer_keys
 from .orders import Order
@@ -27,13 +27,14 @@ PRIVATE_PRESS = ("Regular", "RulebookPress")
 
 
 class DiploBot:
-    def __init__(self, cfg: Config, account: BotConfig, llm: LLM | None, only_games: set[int] | None = None,
+    def __init__(self, cfg: Config, account: BotConfig, llms: dict | None = None, only_games: set[int] | None = None,
                  policy: PolicyClient | None = None, gate: threading.Semaphore | None = None):
         self.cfg = cfg
         self.gate = gate        # shared by the bots: how many may work on a game at once (see run_bots)
         self.only_games = only_games
         self.account = account
-        self.llm = llm
+        # the language models this bot may use, by name ("" for [llm]; see Config.llm_for); None: no model at all
+        self.llms = llms
         self.client = WebDipClient(cfg.server_url, account.api_key)
         self.planner = account.resolved_planner(cfg.planner)
         self.policy = policy
@@ -117,7 +118,7 @@ class DiploBot:
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
         # the same in every process (unlike hash() of a str), so a restart mid-phase plans what it planned before
         plan_seed = zlib.crc32(f"{game_id}-{s.me}-{phase_key}".encode())
-        nego = Negotiator(self.llm, s, mem, persona=self.account.resolved_persona(),
+        nego = Negotiator(self._llm_for(s), s, mem, persona=self.account.resolved_persona(),
                           rng=random.Random(plan_seed), plan_seed=plan_seed,
                           plan_with=lambda r: self._plan(s, r, plan_seed))
         if not nego.persona.holds_grudges and mem.enemies:
@@ -162,6 +163,11 @@ class DiploBot:
         mem.save(path)
 
     # ------------------------------------------------------------------ pieces
+    def _llm_for(self, s):
+        if self.llms is None:
+            return None
+        return self.llms[self.cfg.llm_for(self.account, s.me, s.map)]
+
     def _plan(self, s, rel, seed: int):
         return make_planner(self.planner, s, rel, seed, self.policy, self.policy_settings).plan()
 
@@ -372,15 +378,19 @@ def _same(o: Order, r: dict) -> bool:
 
 
 def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> None:
-    def make_llm() -> LLM:
-        return LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
-
+    names = cfg.llm_names_in_use()
     if cfg.llm.enabled:
-        if make_llm().available():
-            log.info("Using language model %s at %s", cfg.llm.model, cfg.llm.base_url)
-        else:
-            log.error("Language model at %s is not reachable; messages go unanswered (and orders unsubmitted in "
-                      "games with new messages) until it is", cfg.llm.base_url)
+        for name in names:
+            settings = cfg.llm_settings(name)
+            users = ([f"{c} (whichever bot plays it)" for c, n in cfg.country_llm.items() if n == name]
+                     + [b.name for b in cfg.bots if b.llm == name])
+            who = "the other bots" if not name else ", ".join(users)
+            if make_llm(settings).available():
+                log.info("Language model %s for %s", describe(settings), who)
+            else:
+                log.error("Language model %s (for %s) is not reachable%s; messages go unanswered (and orders "
+                          "unsubmitted in games with new messages) until it is", describe(settings), who,
+                          " (is `claude` installed and logged in?)" if settings.provider == "claude-code" else "")
     else:
         log.warning("No language model: fine for no-press games, but a game where a player writes to a bot stops "
                     "with an error until [llm] is enabled")
@@ -401,8 +411,9 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
     heuristic_bots = [b.name for b in cfg.bots if b.name not in policy_bots]
     if heuristic_bots:
         log.info("The heuristic planner chooses orders for %s", ", ".join(heuristic_bots))
-    # each bot its own connections to the model and the policy service, as they run on threads of their own
-    bots = [DiploBot(cfg, acct, make_llm() if cfg.llm.enabled else None, only_games,
+    # each bot its own connections to the models and the policy service, as they run on threads of their own
+    bots = [DiploBot(cfg, acct, {n: make_llm(cfg.llm_settings(n)) for n in names} if cfg.llm.enabled else None,
+                     only_games,
                      PolicyClient(cfg.policy.url, timeout=cfg.policy.timeout) if policy_bots else None)
             for acct in cfg.bots]
     if not bots:

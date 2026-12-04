@@ -28,7 +28,7 @@ from conftest import COUNTRIES, make_state  # noqa: E402
 import json  # noqa: E402
 
 from diplobot.config import Config  # noqa: E402
-from diplobot.llm import LLM, LLMError  # noqa: E402
+from diplobot.llm import LLMError, describe, make_llm  # noqa: E402
 from diplobot.mapdata import GameMap  # noqa: E402
 from diplobot.memory import GameMemory  # noqa: E402
 from diplobot.press import Negotiator  # noqa: E402
@@ -152,13 +152,13 @@ def readings(gmap, interp) -> set:
     return out
 
 
-def read_case(case, runs: int, cfg: Config, gmap, game_json) -> tuple[int, list[str]]:
+def read_case(case, runs: int, settings, gmap, game_json) -> tuple[int, list[str]]:
     """Read one message `runs` times; returns (right readings, lines to print)."""
     country, sender, units, text, expected, *maybe = case
     history = []
     if isinstance(text, list):
         history, text = text[:-1], text[-1]
-    llm = LLM(cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key, cfg.llm.temperature, cfg.llm.timeout)
+    llm = make_llm(settings)
     s = board(gmap, game_json, country, units)
     want = {tuple(x) for x in expected}
     allowed = want | {tuple(x) for x in (maybe[0] if maybe else [])}
@@ -193,17 +193,22 @@ def main() -> None:
                     help="messages read at once (match the model server's parallel requests, e.g. OLLAMA_NUM_PARALLEL)")
     ap.add_argument("--only", default="", help="only messages containing this text")
     ap.add_argument("-v", "--verbose", action="store_true", help="show every wrong reading")
+    ap.add_argument("--llm", default="", help="a model from [llms.NAME] in the config (default: [llm])")
+    ap.add_argument("-c", "--config", action="append", help="settings file(s), as for `diplobot run`")
     args = ap.parse_args()
-    cfg = Config.load()
+    cfg = Config.load(args.config)
+    if args.llm and args.llm not in cfg.llms:
+        raise SystemExit(f"No [llms.{args.llm}] in the config")
+    settings = cfg.llm_settings(args.llm)
     gmap = GameMap(json.loads((FIX / "classic_variant.json").read_text()))
     game_json = json.loads((FIX / "s1901_game.json").read_text())
     cases = [c for c in CASES if args.only in (c[3][-1] if isinstance(c[3], list) else c[3])]
-    print(f"model {cfg.llm.model} at {cfg.llm.base_url}, {len(cases)} message(s), {args.runs} run(s) each, "
+    print(f"model {describe(settings)}, {len(cases)} message(s), {args.runs} run(s) each, "
           f"{args.jobs} at a time", flush=True)
     right = 0
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for got_right, lines in pool.map(lambda c: read_case(c, args.runs, cfg, gmap, game_json), cases):
+        for got_right, lines in pool.map(lambda c: read_case(c, args.runs, settings, gmap, game_json), cases):
             right += got_right
             print("\n".join(lines if args.verbose else lines[:1]), flush=True)
     total = len(cases) * args.runs

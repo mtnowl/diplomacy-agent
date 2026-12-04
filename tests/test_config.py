@@ -57,6 +57,7 @@ def test_the_committed_settings_load_and_hold_no_secrets(clean_env, monkeypatch)
     assert all(b.name.startswith("dipgpt") for b in main.bots)
     for f in [ROOT / "diplobot.toml", *sorted((ROOT / "configs").glob("*.toml"))]:
         assert "api_key = \"" not in f.read_text().replace('api_key = ""', ""), f
+        assert "oauth_token = \"" not in f.read_text().replace('oauth_token = ""', ""), f
         cfg = Config.load(["diplobot.toml", str(f.relative_to(ROOT))])
         assert cfg.bots and not any(b.api_key for b in cfg.bots)
     compare = Config.load(["diplobot.toml", "configs/compare-planners.toml"])

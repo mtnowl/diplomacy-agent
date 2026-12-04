@@ -31,7 +31,7 @@ class SlowBot(DiploBot):
 def test_bots_run_at_once_up_to_the_limit():
     cfg = Config(parallel_bots=2)
     SlowBot.played, SlowBot.most_busy = [], 0
-    bots =[SlowBot(cfg, BotConfig(f"bot{i}", "key"), llm=None) for i in range(5)]
+    bots =[SlowBot(cfg, BotConfig(f"bot{i}", "key"), llms=None) for i in range(5)]
     started = time.monotonic()
     run_bots(bots, cfg, once=True)
     took = time.monotonic() - started
@@ -49,6 +49,6 @@ class BrokenBot(DiploBot):
 def test_a_failing_bot_does_not_stop_the_others():
     cfg = Config(parallel_bots=4)
     SlowBot.played = []
-    bots = [BrokenBot(cfg, BotConfig("broken", "key"), llm=None), SlowBot(cfg, BotConfig("fine", "key"), llm=None)]
+    bots = [BrokenBot(cfg, BotConfig("broken", "key"), llms=None), SlowBot(cfg, BotConfig("fine", "key"), llms=None)]
     run_bots(bots, cfg, once=True)
     assert sorted(SlowBot.played) == [("fine", 1), ("fine", 2)]
