@@ -95,7 +95,7 @@ class Coach:
         for g in self.bot.client.list_games():
             out.append({"coach": self.name, "gameID": int(g["gameID"]), "name": g.get("name", ""),
                         "countryID": g.get("countryID"), "turn": g.get("turn"), "phase": g.get("phase"),
-                        "turnText": turn_label(g.get("turn")) if g.get("phase") != "Pre-game" else "Pre-game",
+                        "turnText": turn_label(g.get("turn"), g.get("phase")) if g.get("phase") != "Pre-game" else "Pre-game",
                         "over": g.get("gameOver", "No") != "No"})
         return sorted(out, key=lambda g: (g["over"], -g["gameID"]))
 
@@ -135,7 +135,7 @@ class Coach:
         s, m = v.s, v.s.map
         return {
             "coach": self.name, "gameID": s.game_id, "name": v.lg.context.get("game", {}).get("name", ""),
-            "country": m.country_name(s.me), "turnText": s.turn_text, "phase": s.phase,
+            "country": m.country_name(s.me), "turnText": turn_label(s.turn, s.phase), "phase": s.phase,
             "deadline": s.process_time, "status": v.status, **v.orders(short=True),
             "lastTurnText": v.last_turn_text,
             "ready": v.ready, "messages": len(v.messages),

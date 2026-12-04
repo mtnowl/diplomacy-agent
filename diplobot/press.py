@@ -77,11 +77,13 @@ def without_order_lists(text: str) -> str:
     return re.split(r"\n\n(?:Orders|Plan this turn): ", text)[0]
 
 
-def turn_label(turn: int | None) -> str:
-    """A game turn number as players say it: 0 is "Spring 1901", 3 is "Autumn 1902"."""
+def turn_label(turn: int | None, phase: str | None = None) -> str:
+    """A game turn number as players say it: 0 is "Spring 1901", 3 is "Autumn 1902". webDiplomacy has no turn of
+    its own for winter: an autumn turn's Builds phase is it, so with phase "Builds" turn 1 is "Winter 1901"."""
     if turn is None or turn < 0:
         return "earlier"
-    return f"{'Spring' if turn % 2 == 0 else 'Autumn'} {1901 + turn // 2}"
+    season = "Winter" if phase == "Builds" else "Spring" if turn % 2 == 0 else "Autumn"
+    return f"{season} {1901 + turn // 2}"
 
 
 def board_brief(state: GameState, focus: int | None = None, everyone: bool = False) -> str:
