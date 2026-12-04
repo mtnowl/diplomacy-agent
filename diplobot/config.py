@@ -92,6 +92,11 @@ class BotConfig:
     def resolved_persona(self) -> Persona:
         return resolve(self.persona, self.voice or None)
 
+    @property
+    def is_coach(self) -> bool:
+        """A coach (persona = "coach") runs on a player's own account and only advises them; it never plays."""
+        return self.resolved_persona().coaches
+
 
 @dataclass
 class TesterConfig:
@@ -112,10 +117,13 @@ class Config:
     max_openers_per_phase: int = 3         # conversations a bot starts in a movement phase
     parallel_bots: int = 4                 # bots working on a game at once (the model server's parallel requests)
     planner: str = "policy"                # how bots choose orders: "policy" (the network) or "heuristic"
+    coach_host: str = "127.0.0.1"          # where the coaches' web page listens (see coach.py)
+    coach_port: int = 43100
     keys_file: Path = Path(DEFAULT_KEYS_FILE)
     llm: LLMConfig = field(default_factory=LLMConfig)
     llms: dict[str, LLMConfig] = field(default_factory=dict)   # other models, by name: [llms.NAME]
     country_llm: dict[str, str] = field(default_factory=dict)  # country (name or "Eng") -> a name in llms
+    coach_llm: LLMConfig = field(default_factory=LLMConfig)    # the coaches' model: [coach_llm], from [llm]
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     bots: list[BotConfig] = field(default_factory=list)
     tester: TesterConfig = field(default_factory=TesterConfig)
@@ -143,7 +151,8 @@ class Config:
 
         cfg = cls(files=files, keys_file=keys_file)
         for key in ("server_url", "poll_seconds", "negotiation_seconds", "ready_check_seconds",
-                    "max_replies_per_phase", "max_openers_per_phase", "parallel_bots", "planner"):
+                    "max_replies_per_phase", "max_openers_per_phase", "parallel_bots", "planner",
+                    "coach_host", "coach_port"):
             if key in data:
                 setattr(cfg, key, type(getattr(cfg, key))(data[key]))
         if "data_dir" in data:
@@ -158,6 +167,8 @@ class Config:
         for name, table in data.get("llms", {}).items():
             # each starts from [llm] and changes what it names
             cfg.llms[name] = _llm_settings(table, cfg.llm, f"[llms.{name}]")
+        # the coaches' model, kept apart from the bots': starts from [llm] and changes what [coach_llm] sets
+        cfg.coach_llm = _llm_settings(data.get("coach_llm", {}), cfg.llm, "[coach_llm]")
         cfg.country_llm = {str(k): str(v) for k, v in data.get("country_llm", {}).items()}
         for country, name in cfg.country_llm.items():
             if name not in cfg.llms:
@@ -171,6 +182,8 @@ class Config:
             if planner not in ("", *PLANNERS):
                 raise ValueError(f"bots[{i}].planner must be \"policy\" or \"heuristic\", not {planner!r}")
             name = b.get("name", f"bot{i + 1}")
+            if b.get("llm") and resolve(b.get("persona")).coaches:
+                raise ValueError(f"bots[{i}] ({name}) is a coach: its model is [coach_llm], not llm = {b['llm']!r}")
             if b.get("llm") and b["llm"] not in cfg.llms:
                 raise ValueError(f"bots[{i}] ({name}) has llm = {b['llm']!r}, but there is no [llms.{b['llm']}]")
             cfg.bots.append(BotConfig(name=name, api_key=b.get("api_key") or keys.get(name, ""),
@@ -181,6 +194,7 @@ class Config:
         cfg.server_url = env.get("DIPLOBOT_SERVER_URL", cfg.server_url)
         cfg.policy.url = env.get("DIPLOBOT_POLICY_URL", cfg.policy.url)
         cfg.planner = env.get("DIPLOBOT_PLANNER", cfg.planner)
+        cfg.coach_host = env.get("DIPLOBOT_COACH_HOST", cfg.coach_host)
         if cfg.planner not in PLANNERS:
             raise ValueError(f"planner must be \"policy\" or \"heuristic\", not {cfg.planner!r}")
         return cfg
@@ -190,7 +204,8 @@ class Config:
         return self.llms[name] if name else self.llm
 
     def llm_names_in_use(self) -> list[str]:
-        return sorted({""} | {b.llm for b in self.bots} | set(self.country_llm.values()))
+        """The models the playing bots use (the coaches use coach_llm)."""
+        return sorted({""} | {b.llm for b in self.players} | set(self.country_llm.values()))
 
     def llm_for(self, bot: BotConfig, country: int, gmap) -> str:
         """Which model (a name for llm_settings) the bot uses where it plays this country: the country's in
@@ -202,6 +217,15 @@ class Config:
             if cid == country:
                 return name
         return bot.llm
+
+    @property
+    def players(self) -> list[BotConfig]:
+        """The bots that play their games (everyone but the coaches)."""
+        return [b for b in self.bots if not b.is_coach]
+
+    @property
+    def coaches(self) -> list[BotConfig]:
+        return [b for b in self.bots if b.is_coach]
 
     def missing_keys(self) -> list[str]:
         return [b.name for b in self.bots if not b.api_key]
