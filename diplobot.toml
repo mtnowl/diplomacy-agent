@@ -46,7 +46,8 @@ timeout = 180
 
 # Other models, by name, for some bots or countries: each [llms.NAME] starts from [llm] and changes what it sets.
 # provider = "claude-code" runs the `claude` command line, so it uses what Claude Code is logged in with (e.g. a
-# Claude subscription; ANTHROPIC_API_KEY is ignored): model is an alias (haiku, sonnet, opus) or a full model name,
+# Claude subscription; ANTHROPIC_API_KEY is ignored). In the bots container it signs in with a token from
+# `claude setup-token`, kept in keys.toml as [llm] oauth_token. model is an alias (haiku, sonnet, opus) or a full name,
 # effort is low, medium, high, xhigh or max. Then pick it per bot (llm = "NAME" in [[bots]]) or per country,
 # whichever bot account plays it ([country_llm]; that wins over the bot's). configs/claude-england.toml has one.
 #

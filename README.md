@@ -201,8 +201,9 @@ The main knobs:
   Claude subscription), with `model = "haiku"` (or sonnet, opus, a full name) and `effort = "low"` (to `max`). A
   `[[bots]]` entry picks one with `llm = "NAME"`; `[country_llm]` picks one for a country (`England = "haiku"`, or
   `Eng`), whichever account plays it, and wins over the bot's. `configs/claude-england.toml` gives England Haiku at
-  low effort. `claude` runs on the host, not in the bots container, so run `diplobot run` there (`docker compose
-  stop bots` first); `tools/eval_reading.py --llm NAME` measures that model.
+  low effort. The bots container has Claude Code: sign it in by running `claude setup-token` on your machine and
+  putting the token in `keys.toml` as `[llm] oauth_token = "..."` (run on your machine, `claude` uses its own
+  login). `tools/eval_reading.py --llm NAME` measures that model.
 - `planner`: how bots choose orders, `"policy"` (the default: the policy network) or `"heuristic"`; a `[[bots]]`
   entry can set its own, e.g. to compare the two. `DIPLOBOT_PLANNER` overrides the default. `run` refuses to start
   if a policy bot has no service to talk to.

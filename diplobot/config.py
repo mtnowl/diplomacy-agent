@@ -5,7 +5,7 @@ Files, merged in order (later ones win; tables merge key by key, and a `bots` li
   diplobot.toml         the settings and the bots (names, personas, planners), committed to the repository
   diplobot.local.toml   optional personal changes, not committed
   keys.toml             the secrets, not committed: API keys by account name ([keys]), the [tester]'s key, an
-                        [llm] api_key; `diplobot local setup` writes it
+                        [llm] api_key or oauth_token; `diplobot local setup` writes it
 
 `-c FILE` (repeatable) replaces the first two, e.g. `-c diplobot.toml -c configs/compare-planners.toml` to play
 with a variation kept in configs/. The keys file is `keys_file` in the settings (default keys.toml), or
@@ -47,8 +47,9 @@ class LLMConfig:
     temperature: float = 0.7
     timeout: float = 180.0
     effort: str = ""             # claude-code only: low, medium, high, xhigh or max; empty: Claude Code's default
+    oauth_token: str = ""        # claude-code only, in keys.toml: from `claude setup-token`; empty: claude's own login
 
-LLM_KEYS = ("provider", "base_url", "model", "api_key", "temperature", "timeout", "effort")
+LLM_KEYS = ("provider", "base_url", "model", "api_key", "temperature", "timeout", "effort", "oauth_token")
 
 
 def _llm_settings(table: dict, start: LLMConfig, where: str) -> LLMConfig:

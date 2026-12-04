@@ -1,9 +1,18 @@
 # England talks with Claude Haiku at low effort through Claude Code (your Claude subscription), whichever bot
-# account plays it; the other countries keep [llm] from diplobot.toml. Layer it on the usual settings:
+# account plays it; the other countries keep [llm] from diplobot.toml.
+#
+# In the bots container (it has Claude Code installed):
+#   1. On your own machine, run `claude setup-token`: it opens a browser and prints a token that lasts a year.
+#   2. Put the token in keys.toml (not committed) as oauth_token under [llm].
+#   3. The container reads diplobot.toml and diplobot.local.toml (not committed), so copy this file's settings
+#      into diplobot.local.toml (`cp configs/claude-england.toml diplobot.local.toml` if you have none), then
+#      `docker compose restart bots`.
+#
+# By hand on your own machine, `claude` uses its own login and needs no token:
 #
 #   python -m diplobot run -c diplobot.toml -c configs/claude-england.toml --game N
 #
-# Claude Code must be installed and logged in (`claude auth login`). How well Haiku reads orders:
+# How well Haiku reads orders:
 #
 #   .venv/bin/python tools/eval_reading.py -c diplobot.toml -c configs/claude-england.toml --llm haiku
 #

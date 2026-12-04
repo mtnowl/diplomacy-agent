@@ -94,6 +94,8 @@ with open({str(log)!r}, "a") as f:
     f.write(json.dumps({{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "cwd": os.getcwd(),
                         "has_api_key": "ANTHROPIC_API_KEY" in os.environ}}) + "\\n")
 print({json.dumps(json.dumps(reply))})
+print(json.dumps({{"token": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"),
+                  "config": os.environ.get("CLAUDE_CONFIG_DIR")}}), file=sys.stderr)
 ''')
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     return script
@@ -116,6 +118,20 @@ def test_claude_code_runs_without_tools_settings_or_api_key(tmp_path, monkeypatc
     assert not call["has_api_key"] and call["cwd"] != os.getcwd()
     assert call["stdin"] == render_turns(messages[1:])
     assert call["stdin"].index("example out") < call["stdin"].index("the real one")
+
+
+def test_the_token_comes_from_the_keys_file_and_gets_a_config_dir_of_its_own(tmp_path, clean_env, monkeypatch):
+    keys = tmp_path / "keys.toml"
+    keys.write_text('[llm]\noauth_token = "sk-ant-oat01-test"\n')
+    monkeypatch.setenv("DIPLOBOT_KEYS_FILE", str(keys))
+    cfg = load(tmp_path, ENGLAND_SETTINGS)
+    haiku = cfg.llm_settings("haiku")
+    assert haiku.oauth_token == "sk-ant-oat01-test"      # [llms.haiku] starts from [llm], token included
+    llm = make_llm(haiku)
+    env = llm._env()
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-test"
+    assert env["CLAUDE_CONFIG_DIR"].startswith(llm._cwd)
+    assert "CLAUDE_CONFIG_DIR" not in ClaudeCodeLLM("haiku")._env()   # no token: claude's own login and settings
 
 
 def test_a_claude_code_error_is_an_llm_error(tmp_path, monkeypatch):

@@ -87,23 +87,29 @@ class ClaudeCodeLLM:
 
     It runs with Claude Code's own system prompt replaced by ours, no tools, no settings files (so no hooks or
     plugins), no saved session, and from an empty directory (so no CLAUDE.md). ANTHROPIC_API_KEY is left out of its
-    environment, so it signs in the way `claude` does interactively (`claude auth login`, e.g. a subscription)
-    rather than billing an API key. Temperature and max_tokens have no equivalent there and are ignored; the
-    prompts already ask for short answers.
+    environment, so it never bills an API key: it signs in with `oauth_token` (from `claude setup-token`, e.g. in a
+    container, with a configuration directory of its own) or else the way `claude` does interactively (`claude auth
+    login`, or CLAUDE_CODE_OAUTH_TOKEN in the environment). Temperature and max_tokens have no equivalent there and
+    are ignored; the prompts already ask for short answers.
     """
 
-    def __init__(self, model: str = "haiku", effort: str = "", timeout: float = 180.0, command: str = "claude"):
+    def __init__(self, model: str = "haiku", effort: str = "", timeout: float = 180.0, oauth_token: str = "",
+                 command: str = "claude"):
         self.model = model
         self.effort = effort
         self.timeout = timeout
+        self.oauth_token = oauth_token
         self.command = command
         self.calls = 0
         self.seconds = 0.0
         self._cwd = tempfile.mkdtemp(prefix="diplobot-claude-")
 
-    @staticmethod
-    def _env() -> dict:
-        return {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    def _env(self) -> dict:
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        if self.oauth_token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = self.oauth_token
+            env["CLAUDE_CONFIG_DIR"] = os.path.join(self._cwd, ".claude")   # writable, and nobody's settings
+        return env
 
     def _argv(self, system: str) -> list[str]:
         argv = [self.command, "-p", "--output-format", "json", "--model", self.model, "--tools", "",
@@ -143,14 +149,14 @@ class ClaudeCodeLLM:
         return parse_json(self.chat(messages, json_mode=True))
 
     def available(self) -> bool:
-        """Whether `claude` is installed and logged in (without ANTHROPIC_API_KEY, as for the calls)."""
+        """Whether `claude` is installed and answers: one short call, as `claude auth status` takes any token."""
         if not shutil.which(self.command):
             return False
         try:
-            proc = subprocess.run([self.command, "auth", "status"], capture_output=True, text=True, timeout=30,
-                                  env=self._env())
-            return proc.returncode == 0 and bool(json.loads(proc.stdout).get("loggedIn"))
-        except (OSError, subprocess.TimeoutExpired, ValueError):
+            self.chat([{"role": "system", "content": "Answer in one word."},
+                       {"role": "user", "content": "Say OK."}])
+            return True
+        except LLMError:
             return False
 
 
@@ -167,7 +173,7 @@ def render_turns(messages: list[dict]) -> str:
 def make_llm(settings) -> LLM | ClaudeCodeLLM:
     """The client for one set of model settings (a config.LLMConfig)."""
     if settings.provider == "claude-code":
-        return ClaudeCodeLLM(settings.model, settings.effort, settings.timeout)
+        return ClaudeCodeLLM(settings.model, settings.effort, settings.timeout, settings.oauth_token)
     return LLM(settings.base_url, settings.model, settings.api_key, settings.temperature, settings.timeout)
 
 
