@@ -820,7 +820,8 @@ class Negotiator:
             if c["from"] == self.me_name:
                 # the orders listed under our earlier replies belong to their turn; left in, the model repeats them
                 text = re.split(r"\n\n(?:Orders|Plan this turn): ", text)[0]
-            lines.append(f"[{turn_label(c.get('turn'))}] {c['from']}: {self.s.map.expand_abbreviations(text)}")
+            # as written: spelled-out abbreviations ("mar (Marseilles) s (supports)") get copied into the reply
+            lines.append(f"[{turn_label(c.get('turn'))}] {c['from']}: {text}")
         convo = "\n".join(lines) or "(no messages yet)"
         prompt = (f"{board_brief(self.s, focus=to, everyone=everyone)}\n"
                   f"Agreements with {self.s.map.country_name(to)}: {relations_brief(self.s, self.mem, focus=to)}.\n"
@@ -901,7 +902,7 @@ class Negotiator:
                          "don't list them; just say they can change them by giving you exact orders.")
         plans = (f"Your plans as things stand (they change if a player gives you new orders or goals):\n"
                  f"{plan_brief(self.s, rel, plan)}\n") if plan and sharing else ""
-        instruction = (f"{m.country_name(sender)} just wrote: \"{m.expand_abbreviations(text)}\"\n"
+        instruction = (f"{m.country_name(sender)} just wrote: \"{text}\"\n"
                        f"What you have decided:\n" + "\n".join(lines) + "\n" + plans +
                        "Now write your reply as a natural, friendly message in your own voice: confirm what you "
                        "agree to, and gently explain what you won't do. These decisions are final and complete: "

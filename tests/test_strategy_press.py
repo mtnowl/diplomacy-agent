@@ -165,7 +165,7 @@ def test_order_notation_is_spelled_out_for_the_model(gmap):
         assert x(text) == text
 
 
-def test_model_sees_spelled_out_abbreviations(gmap, game_json):
+def test_only_the_reader_sees_spelled_out_abbreviations(gmap, game_json):
     class Recorder:
         def __init__(self):
             self.prompts = []
@@ -183,7 +183,10 @@ def test_model_sees_spelled_out_abbreviations(gmap, game_json):
     nego = Negotiator(llm, s, GameMemory(game_id=1, country=COUNTRIES["Turkey"]))
     interp = nego.interpret(COUNTRIES["Russia"], "ally with me, give me rum")
     nego.compose_reply(COUNTRIES["Russia"], "ally with me, give me rum", nego.decide(COUNTRIES["Russia"], interp, None))
-    assert all("give me rum (Rumania)" in p for p in llm.prompts) and len(llm.prompts) == 2
+    reading, writing = llm.prompts
+    assert "give me rum (Rumania)" in reading
+    # the writer sees the message as written: given the spelled-out version, it copies the brackets into its reply
+    assert "give me rum" in writing and "(Rumania)" not in writing
 
 
 def test_we_write_territories_as_abbreviations(gmap):
