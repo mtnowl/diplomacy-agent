@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlparse
 from .api import WebDipError
 from .bot import DiploBot
 from .config import BotConfig, Config
-from .llm import LLMError, make_llm
+from .llm import LLMError, describe, make_llm
 from .loader import LoadedGame, clean_text, load_game
 from .memory import GameMemory
 from .orders import Order
@@ -65,10 +65,11 @@ class View:
 
 
 class Coach:
-    def __init__(self, cfg: Config, account: BotConfig, llms: dict | None, policy: PolicyClient | None):
+    def __init__(self, cfg: Config, account: BotConfig, llm, policy: PolicyClient | None):
         # the bot machinery on the player's account: loading, memory, goals and planner (DiploBot never plays a
         # coach's games: poll_once returns at once for one)
-        self.bot = DiploBot(cfg, account, llms, policy=policy)
+        self.bot = DiploBot(cfg, account, None, policy=policy)
+        self.llm = llm      # [coach_llm]; None when [llm] is disabled
         self.cfg = cfg
         self.account = account
         self.persona = account.resolved_persona()
@@ -143,8 +144,9 @@ class Coach:
         with self.lock:
             v = self.look(game_id)
             s = v.s
-            llm = self._llm(s)
-            answer = llm.chat([{"role": "system", "content": self._system_prompt(s)},
+            if self.llm is None:
+                raise CoachError("The coach needs a language model, and [llm] is disabled")
+            answer = self.llm.chat([{"role": "system", "content": self._system_prompt(s)},
                                {"role": "user", "content": self._prompt(v, question)}],
                               temperature=0.5, max_tokens=900).strip()
             if not answer:
@@ -160,12 +162,6 @@ class Coach:
             v.mem.conversations.pop(str(v.s.me), None)
             v.mem.save(self.bot.memory_path(game_id))
             return self.view_json(v)
-
-    def _llm(self, s):
-        if not self.bot.llms:
-            raise CoachError("The coach needs a language model, and [llm] is disabled")
-        # the coach's own model if it names one, otherwise whichever the bots would use for this country
-        return self.bot.llms[self.account.llm or self.cfg.llm_for(self.account, s.me, s.map)]
 
     def _system_prompt(self, s) -> str:
         country = s.map.country_name(s.me)
@@ -310,8 +306,14 @@ def _goals(s, rel: Relations) -> str:
 
 
 # ---------------------------------------------------------------------- the web page
-def make_coaches(cfg: Config, llm_names: list[str], policy: bool) -> list[Coach]:
-    return [Coach(cfg, acct, {n: make_llm(cfg.llm_settings(n)) for n in llm_names} if cfg.llm.enabled else None,
+def make_coaches(cfg: Config, policy: bool) -> list[Coach]:
+    if cfg.llm.enabled:
+        if make_llm(cfg.coach_llm).available():
+            log.info("Language model %s for the coach", describe(cfg.coach_llm))
+        else:
+            log.error("Language model %s (for the coach, [coach_llm]) is not reachable; questions fail until it is",
+                      describe(cfg.coach_llm))
+    return [Coach(cfg, acct, make_llm(cfg.coach_llm) if cfg.llm.enabled else None,
                   PolicyClient(cfg.policy.url, timeout=cfg.policy.timeout) if policy else None)
             for acct in cfg.coaches]
 
@@ -406,5 +408,4 @@ def run_coaches(cfg: Config) -> None:
     if policy and not PolicyClient(cfg.policy.url, timeout=cfg.policy.timeout).health():
         raise SystemExit(f"The policy service at {cfg.policy.url} is not answering (the coach uses it to suggest "
                          "orders; or give the coach planner = \"heuristic\")")
-    names = sorted({""} | {b.llm for b in cfg.coaches} | set(cfg.country_llm.values()))
-    wait(serve(make_coaches(cfg, names, policy), cfg))
+    wait(serve(make_coaches(cfg, policy), cfg))

@@ -172,9 +172,21 @@ function render() {
   renderLog();
 }
 
+// the little markdown models write anyway (headings, **bold**), as formatting; text nodes only, so no HTML gets in
+function rich(text) {
+  const frag = document.createDocumentFragment();
+  text.split("\n").forEach((line, i) => {
+    if (i) frag.append("\n");
+    const h = line.match(/^\s*#{1,6}\s+(.*)$/);
+    if (h) { frag.append(el("strong", {}, h[1].replace(/\*\*/g, ""))); return; }
+    line.split(/\*\*(.+?)\*\*/).forEach((part, j) => frag.append(j % 2 ? el("strong", {}, part) : part));
+  });
+  return frag;
+}
+
 function bubble(from, text, meta, extra = "") {
   return el("div", {class: `msg ${from === "You" ? "you" : "coach"} ${extra}`},
-            meta ? el("div", {class: "meta"}, meta) : null, text);
+            meta ? el("div", {class: "meta"}, meta) : null, from === "You" ? text : rich(text));
 }
 
 function renderLog(pending) {

@@ -26,6 +26,21 @@ def test_layers_merge_tables_and_replace_the_bot_list(tmp_path, clean_env):
     assert [b.name for b in cfg.bots] == ["c"]
 
 
+def test_the_coach_has_a_model_of_its_own(tmp_path, clean_env):
+    f = tmp_path / "c.toml"
+    f.write_text('[llm]\nmodel = "local"\ntemperature = 0.3\n[coach_llm]\nprovider = "claude-code"\n'
+                 'model = "sonnet"\n[[bots]]\nname = "a"\n[[bots]]\nname = "me"\npersona = "coach"\n')
+    cfg = Config.load([f])
+    assert cfg.llm.model == "local" and (cfg.coach_llm.provider, cfg.coach_llm.model) == ("claude-code", "sonnet")
+    assert cfg.coach_llm.temperature == 0.3          # what [coach_llm] doesn't set comes from [llm]
+    assert cfg.llm_names_in_use() == [""]           # the bots don't use it
+    f.write_text('[[bots]]\nname = "me"\npersona = "coach"\n')
+    assert (Config.load([f]).coach_llm.model, Config.load([f]).coach_llm.provider) == ("qwen2.5:7b", "openai")
+    f.write_text('[llms.x]\nmodel = "m"\n[[bots]]\nname = "me"\npersona = "coach"\nllm = "x"\n')
+    with pytest.raises(ValueError, match="coach_llm"):
+        Config.load([f])
+
+
 def test_keys_come_from_the_keys_file(tmp_path, clean_env, monkeypatch):
     monkeypatch.chdir(tmp_path)
     Path("diplobot.toml").write_text('[[bots]]\nname = "a"\n[[bots]]\nname = "b"\n[tester]\nname = "t"\n')
@@ -55,7 +70,8 @@ def test_the_committed_settings_load_and_hold_no_secrets(clean_env, monkeypatch)
     main = Config.load(["diplobot.toml"])
     assert main.planner == "policy" and len(main.players) == 7
     assert all(b.name.startswith("dipgpt") for b in main.players)
-    assert [(b.name, b.llm) for b in main.coaches] == [("player", "coach")]
+    assert [b.name for b in main.coaches] == ["player"]
+    assert (main.coach_llm.provider, main.coach_llm.model) == (main.llm.provider, main.llm.model)
     for f in [ROOT / "diplobot.toml", *sorted((ROOT / "configs").glob("*.toml"))]:
         assert "api_key = \"" not in f.read_text().replace('api_key = ""', ""), f
         assert "oauth_token = \"" not in f.read_text().replace('oauth_token = ""', ""), f

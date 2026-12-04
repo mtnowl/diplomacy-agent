@@ -106,17 +106,18 @@ persona = "obedient"
 # nothing and talks to nobody, but answers your questions at http://localhost:43100 (coach_port). Running on your
 # account, it sees what you see: the board, your private messages, the orders you've saved but not yet readied.
 # It also shows what the policy network would order for you and what it expects the other powers to order.
-# `local setup` gives the account an API key. It writes with [llms.coach] (Claude Sonnet through Claude Code, like
-# configs/claude-england.toml: needs [llm] oauth_token in keys.toml); drop the llm line to use [llm] instead.
+# `local setup` gives the account an API key. It writes with [coach_llm] below.
 [[bots]]
 name = "player"
 persona = "coach"
-llm = "coach"
 
-[llms.coach]
-provider = "claude-code"
-model = "sonnet"
-effort = "low"
+# The coach's model, apart from the bots': it starts from [llm] (the local model) and changes what it sets, with the
+# same keys as [llm]. On a CPU the local model takes a minute or more per answer; for Claude through Claude Code
+# (needs [llm] oauth_token in keys.toml, as for configs/claude-england.toml):
+#   provider = "claude-code"
+#   model = "sonnet"
+#   effort = "low"
+[coach_llm]
 timeout = 300
 
 # A non-bot account for talking to the bots from the command line (`diplobot say`); `local setup` creates it

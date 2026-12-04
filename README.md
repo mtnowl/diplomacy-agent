@@ -134,9 +134,10 @@ orders for your units, steered by the goals a bot would choose in your place, an
 other power will order. The coach plays nothing and talks to nobody: it never submits orders, sends messages or
 votes. Conversations are kept per game in `.diplobot/player/`.
 
-It writes with Claude Sonnet through Claude Code (`[llms.coach]` in `diplobot.toml`, signed in with the `[llm]
-oauth_token` in `keys.toml`, as for `configs/claude-england.toml`); drop its `llm` line to use the local model
-instead. If you log on with another name (`PLAYER_NAME`), change the coach entry's `name` to match. `python -m
+It writes with its own model, `[coach_llm]` in `diplobot.toml`: that starts from `[llm]` (the local model) and
+changes what it sets, so it can be pointed at something stronger without touching the bots, e.g. Claude through
+Claude Code (`provider = "claude-code"`, `model = "sonnet"`; see `configs/claude-england.toml` for the token). On a
+CPU the local model takes a minute or more per answer. If you log on with another name (`PLAYER_NAME`), change the coach entry's `name` to match. `python -m
 diplobot coach` runs the page alone, outside docker (with `claude` using your own login). Keep in mind the
 predictions come from the same network the bots play with, so against these bots they're a strong hint.
 

@@ -123,6 +123,7 @@ class Config:
     llm: LLMConfig = field(default_factory=LLMConfig)
     llms: dict[str, LLMConfig] = field(default_factory=dict)   # other models, by name: [llms.NAME]
     country_llm: dict[str, str] = field(default_factory=dict)  # country (name or "Eng") -> a name in llms
+    coach_llm: LLMConfig = field(default_factory=LLMConfig)    # the coaches' model: [coach_llm], from [llm]
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     bots: list[BotConfig] = field(default_factory=list)
     tester: TesterConfig = field(default_factory=TesterConfig)
@@ -166,6 +167,8 @@ class Config:
         for name, table in data.get("llms", {}).items():
             # each starts from [llm] and changes what it names
             cfg.llms[name] = _llm_settings(table, cfg.llm, f"[llms.{name}]")
+        # the coaches' model, kept apart from the bots': starts from [llm] and changes what [coach_llm] sets
+        cfg.coach_llm = _llm_settings(data.get("coach_llm", {}), cfg.llm, "[coach_llm]")
         cfg.country_llm = {str(k): str(v) for k, v in data.get("country_llm", {}).items()}
         for country, name in cfg.country_llm.items():
             if name not in cfg.llms:
@@ -179,6 +182,8 @@ class Config:
             if planner not in ("", *PLANNERS):
                 raise ValueError(f"bots[{i}].planner must be \"policy\" or \"heuristic\", not {planner!r}")
             name = b.get("name", f"bot{i + 1}")
+            if b.get("llm") and resolve(b.get("persona")).coaches:
+                raise ValueError(f"bots[{i}] ({name}) is a coach: its model is [coach_llm], not llm = {b['llm']!r}")
             if b.get("llm") and b["llm"] not in cfg.llms:
                 raise ValueError(f"bots[{i}] ({name}) has llm = {b['llm']!r}, but there is no [llms.{b['llm']}]")
             cfg.bots.append(BotConfig(name=name, api_key=b.get("api_key") or keys.get(name, ""),
@@ -199,7 +204,8 @@ class Config:
         return self.llms[name] if name else self.llm
 
     def llm_names_in_use(self) -> list[str]:
-        return sorted({""} | {b.llm for b in self.bots} | set(self.country_llm.values()))
+        """The models the playing bots use (the coaches use coach_llm)."""
+        return sorted({""} | {b.llm for b in self.players} | set(self.country_llm.values()))
 
     def llm_for(self, bot: BotConfig, country: int, gmap) -> str:
         """Which model (a name for llm_settings) the bot uses where it plays this country: the country's in

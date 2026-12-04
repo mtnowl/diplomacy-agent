@@ -421,7 +421,7 @@ def run(cfg: Config, once: bool = False, only_games: set[int] | None = None) -> 
     server = None
     if cfg.coaches and not once:
         from .coach import make_coaches, serve
-        server = serve(make_coaches(cfg, names, bool(policy_bots)), cfg)
+        server = serve(make_coaches(cfg, bool(policy_bots)), cfg)
     # each bot its own connections to the models and the policy service, as they run on threads of their own
     bots = [DiploBot(cfg, acct, {n: make_llm(cfg.llm_settings(n)) for n in names} if cfg.llm.enabled else None,
                      only_games,

@@ -86,7 +86,7 @@ def test_asking_briefs_the_model_and_remembers_the_conversation(gmap, game_json,
     lg = _game(gmap, game_json, slots, ["Saved"], msgs)
     monkeypatch.setattr("diplobot.coach.load_game", lambda client, game_id, **kw: lg)
     llm = FakeLLM()
-    coach = Coach(cfg, cfg.coaches[0], {"": llm}, None)
+    coach = Coach(cfg, cfg.coaches[0], llm, None)
     r = coach.ask(lg.state.game_id, "What now?")
     assert r["answer"] == "Move F Edi - NTH."
     system, prompt = llm.prompts[0][0]["content"], llm.prompts[0][1]["content"]
