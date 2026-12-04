@@ -23,6 +23,9 @@ ready_check_seconds = 2
 max_replies_per_phase = 4
 # Conversations a bot starts per movement phase (two more in the first spring)
 max_openers_per_phase = 3
+# Each bot runs on its own, and this many can work on a game (read, write, plan) at once. Match the model server's
+# parallel requests (compose.yml gives Ollama OLLAMA_NUM_PARALLEL=4): any more would only queue there.
+parallel_bots = 4
 # How bots choose orders: "policy" (the policy network, see [policy]) or "heuristic" (the built-in planner).
 # A [[bots]] entry can set its own planner.
 planner = "policy"

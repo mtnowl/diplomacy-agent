@@ -189,6 +189,9 @@ The main knobs:
   only answer, reply to every message). Bots also never repeat
   an offer: each proposes peace to you once (again only after an agreed peace lapses), and after the first spring a
   bot only starts a conversation to offer peace or an alliance, never just to suggest a demilitarised zone.
+- `parallel_bots`: every bot runs on its own, so one busy with the model doesn't hold up the others, and this many
+  (4) can work on a game at once. Match it to the model server's parallel requests: compose.yml starts Ollama with
+  `OLLAMA_NUM_PARALLEL=4`.
 - `[llm]`: model server and model. The model reads every message: a message it can't read is left unanswered and
   read again next poll, with no orders submitted for that game meanwhile. `enabled = false` or `--no-llm` is only for no-press games: without a model, bots can't read
   messages. `tools/eval_reading.py` measures how well the configured model reads terse messages (run it in the
