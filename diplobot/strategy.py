@@ -81,7 +81,10 @@ class Relations:
     offered_supports: list[tuple[int, int, int]] = field(default_factory=list)
     # (country that offered, from parent id of our unit, to parent id): they said they'd support this move of ours
     promised_orders: list["PromisedOrder"] = field(default_factory=list)   # orders for our units they asked for
-    target: int | None = None                             # the power we're currently pressing against
+    # our own goals, which the bot chooses and revises itself (bot.py): a power to expand against and centres to take
+    target: int | None = None
+    aims: set[int] = field(default_factory=set)
+    held_target: int | None = None      # our own target, waiting while a player's goals come first
     # goals a player set us ("directives"): powers to attack, powers to leave alone, places to take or defend
     attack: set[int] = field(default_factory=set)
     spared: set[int] = field(default_factory=set)
@@ -125,15 +128,16 @@ class Planner:
         owner = self.s.sc_owner.get(p)
         if owner == self.s.me:
             return 0.0
+        aim = 2.0 if p in self.rel.aims else 0.0
         if owner is None:
-            return 10.0
+            return 10.0 + aim
         if self.rel.spare(owner):
             return 0.5
-        v = 7.0
+        v = 7.0 + aim
         if owner in self.rel.enemies or owner == self.rel.target:
             v += 3.0
         if owner in self.rel.attack:
-            v += 4.0
+            v += 7.0        # a player's goal outweighs our own target (+3)
         return v
 
     def proximity(self, unit_type: str, terr: int) -> float:
@@ -547,24 +551,52 @@ def neutral_centres_nearby(state: GameState, radius: int = 3) -> int:
     return count
 
 
-def choose_target(state: GameState, relations: Relations) -> int | None:
-    """The neighbour to press against: enemies first, then the weakest nearby power we have no pact with. Once the
-    neutral centres near us are gone, a power we're only at peace with (not allied to) can become the target too:
-    we won't attack while the pact lasts, but we won't renew it either."""
+def choose_target(state: GameState, relations: Relations, grudges: bool = True, current: int | None = None,
+                  stickiness: float = 2.0) -> int | None:
+    """The neighbour to expand against: the weakest nearby power with the most centres next to our units, among
+    those we have no pact with and weren't told to leave alone. Once the neutral centres near us are gone, a power
+    we're only at peace with (not allied to) can become the target too: we won't attack while the pact lasts, but
+    we won't renew it either. With `grudges` (the persona's holds_grudges), powers that attacked us come first.
+    `current`, our present target, is kept unless another power scores `stickiness` more, so goals don't flip
+    every year."""
     best, best_score = None, -1e9
     me = state.me
     allow_peaceful = neutral_centres_nearby(state) == 0
     for c in state.neighbours_of(me):
         if c == me or c == 0 or c not in state.members:
             continue
-        if c not in relations.enemies and (c in relations.allies or (c in relations.peace and not allow_peaceful)):
+        enemy = grudges and c in relations.enemies
+        if not enemy and (c in relations.allies or (c in relations.peace and not allow_peaceful)):
+            continue
+        if c in relations.spared or (relations.exclusive and c not in relations.attack):
             continue
         their_scs_near = 0
         for t, owner in state.sc_owner.items():
             if owner == c and any(state.map.parent(u.terr) in state.map.neighbours(t) | {t}
                                   for u in state.my_units):
                 their_scs_near += 1
-        score = their_scs_near * 2 - state.sc_count(c) + (10 if c in relations.enemies else 0)
+        score = their_scs_near * 2 - state.sc_count(c) + (10 if enemy else 0) + (stickiness if c == current else 0)
         if score > best_score:
             best, best_score = c, score
     return best
+
+
+def aim_ok(state: GameState, relations: Relations, sc: int) -> bool:
+    """Whether a centre is one we could go for: not ours, not in a zone we keep empty, not a spared power's."""
+    owner = state.sc_owner.get(sc)
+    return owner != state.me and sc not in relations.dmz and (owner is None or not relations.spare(owner))
+
+
+def choose_aims(state: GameState, relations: Relations, skip: set[int] = frozenset(), limit: int = 3) -> list[int]:
+    """Centres to go for this year: unowned ones and the target's, within two moves of our units, nearest (then
+    unowned) first. `skip` are centres a player told us to forget."""
+    m = state.map
+    found = []
+    for sc in m.supply_centers:
+        owner = state.sc_owner.get(sc)
+        if sc in skip or not aim_ok(state, relations, sc) or owner not in (None, relations.target):
+            continue
+        d = min((m.distances(u.type, u.terr).get(sc, 99) for u in state.my_units), default=99)
+        if d <= 2:
+            found.append((d, owner is not None, m.name(sc), sc))
+    return [sc for *_, sc in sorted(found)[:limit]]

@@ -19,7 +19,7 @@ from .orders import Order
 from .policy import PolicyClient, PolicyError, PolicySettings, make_planner
 from .press import Negotiator, find_betrayals
 from .state import all_ready
-from .strategy import choose_target
+from .strategy import aim_ok, choose_aims, choose_target
 
 log = logging.getLogger("diplobot")
 
@@ -118,23 +118,21 @@ class DiploBot:
         press_ok = s.press_type in PRIVATE_PRESS and not (s.press_type == "RulebookPress" and s.phase != "Diplomacy")
         # the same in every process (unlike hash() of a str), so a restart mid-phase plans what it planned before
         plan_seed = zlib.crc32(f"{game_id}-{s.me}-{phase_key}".encode())
-        nego = Negotiator(self._llm_for(s), s, mem, persona=self.account.resolved_persona(),
-                          rng=random.Random(plan_seed), plan_seed=plan_seed,
-                          plan_with=lambda r: self._plan(s, r, plan_seed))
+        persona = self.account.resolved_persona()
+
+        def plan_with(r):
+            # a plan a reply describes is made the way the orders are: our own goals reviewed into r, then planned
+            self._review_goals(s, mem, r, persona, tag)
+            return self._plan(s, r, plan_seed)
+        nego = Negotiator(self._llm_for(s), s, mem, persona=persona, rng=random.Random(plan_seed),
+                          plan_seed=plan_seed, plan_with=plan_with)
         if not nego.persona.holds_grudges and mem.enemies:
             mem.enemies = []        # e.g. memory from before the persona changed: no grudges, old or new
 
         self._review_last_turn(lg, mem, nego, tag, press_ok)
 
         rel = mem.relations(s.turn, phase_key)
-        if rel.attack:
-            mem.target = rel.target         # a player told us whom to attack
-        elif mem.target is None or mem.target not in s.active_countries() or mem.target in rel.allies \
-                or (mem.target in rel.peace and s.turn % 2 == 0):
-            # re-pick each spring if the target is someone we've since made peace with
-            mem.target = choose_target(s, rel)
-        rel.target = mem.target
-        plan = self._plan(s, rel, plan_seed)
+        plan = plan_with(rel)
 
         # Talk: answer what came in, then open conversations of our own
         if press_ok:
@@ -146,7 +144,7 @@ class DiploBot:
                 mem.openers_sent_phase = phase_key
             if changed:
                 rel = mem.relations(s.turn, phase_key)
-                plan = self._plan(s, rel, plan_seed)
+                plan = plan_with(rel)
             if mem.draw_voted and s.phase == "Diplomacy":
                 self._vote_draw(s, mem, tag)
 
@@ -167,6 +165,12 @@ class DiploBot:
         if self.llms is None:
             return None
         return self.llms[self.cfg.llm_for(self.account, s.me, s.map)]
+
+    def _review_goals(self, s, mem: GameMemory, rel, persona, tag: str) -> None:
+        change = review_goals(s, mem, rel, persona.holds_grudges, persona.puts_players_first)
+        if change:
+            self.log.info("%s %s", tag, change)
+            mem.log(s.turn_text, change)
 
     def _plan(self, s, rel, seed: int):
         return make_planner(self.planner, s, rel, seed, self.policy, self.policy_settings).plan()
@@ -231,7 +235,7 @@ class DiploBot:
                 changed = True
             summary = "; ".join(f"{d.proposal.type}={'yes' if d.accepted else 'no'}"
                                 + (f" ({', '.join(d.orders)})" if d.orders else f" ({d.reason})" if not d.accepted else "")
-                                for d in decisions if d.proposal.type not in ("other", "question"))
+                                for d in decisions if d.proposal.type not in ("other", "question", "plans"))
             self.log.info("%s    understood: %s%s%s", tag, interp.summary,
                           f" | decided: {summary}" if summary else "",
                           f" | agreed to our proposal: {', '.join(settled)}" if settled else "")
@@ -457,3 +461,33 @@ def _bot_loop(bot: DiploBot, cfg: Config, once: bool) -> None:
                 bot.check_humans_ready()
             except Exception:  # noqa: BLE001
                 bot.log.exception("Checking whether the humans are ready failed")
+
+
+def review_goals(s, mem: GameMemory, rel, grudges: bool, players_first: bool = False) -> str | None:
+    """Our own goals: a power to expand against and the centres to go for. Reviewed each spring (the target is kept
+    unless another power is clearly better), and replaced in any phase once a goal stops making sense: a centre is
+    ours, a power is gone, allied or to be left alone. Players' goals come on top of these; with `players_first`
+    (the persona's puts_players_first) they take clear priority: while a player's attack or take goal is active,
+    the planner gets no target of ours and only our centres that don't compete with it. Our goals are kept in `mem`
+    and come back when the player's goals end. Updates `mem` and `rel`; returns what changed, in words, or None."""
+    before = (mem.target, list(mem.aims))
+    spring = s.phase == "Diplomacy" and s.turn % 2 == 0 and mem.goals_turn < s.turn
+    t = mem.target
+    valid = t is not None and t in s.active_countries() and (
+        (grudges and t in rel.enemies) or (t not in rel.allies and not rel.spare(t)))
+    if spring or not valid:
+        mem.target = choose_target(s, rel, grudges, current=t if valid else None)
+    rel.target = mem.target
+    mem.aims = [a for a in mem.aims if a not in mem.skip_aims and aim_ok(s, rel, a)]
+    if spring or not mem.aims:
+        mem.aims = choose_aims(s, rel, skip=set(mem.skip_aims))
+    if spring:
+        mem.goals_turn = s.turn
+    rel.aims = set(mem.aims)
+    if players_first and (rel.attack or rel.take):
+        rel.held_target, rel.target = rel.target, None
+        rel.aims = {a for a in rel.aims if s.sc_owner.get(a) is None or s.sc_owner.get(a) in rel.attack}
+    if (mem.target, mem.aims) == before:
+        return None
+    return (f"own goals: expand against {s.map.country_name(mem.target) if mem.target else 'nobody'}; "
+            f"go for {', '.join(s.map.name(a) for a in mem.aims) or 'nothing nearby'}")

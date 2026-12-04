@@ -17,6 +17,11 @@ class Persona:
     summary: str = ""           # one line for docs and logs
     holds_grudges: bool = True  # notices broken agreements, says so, and treats the offender as an enemy
     takes_initiative: bool = True   # opens conversations and proposes deals of its own
+    shares_plans: bool = False  # answers questions about its plans, goals and strategy openly, from the orders it
+                                # will really give; otherwise it keeps its plans to itself
+    puts_players_first: bool = False    # a player's attack or take goals take clear priority over its own: while
+                                        # one is active, its own target waits and it only goes for centres that
+                                        # don't compete (unowned ones, or a power it was told to attack)
 
 
 STANDARD_VOICE = "a pragmatic, friendly but shrewd diplomat"
@@ -27,10 +32,12 @@ PRESETS: dict[str, Persona] = {
         voice="an eager-to-please, deferential diplomat who happily goes along with whatever is asked",
         obedient=True,
         summary="agrees to anything a human player asks (peace, alliances, DMZs, supports, orders, draws), "
-                "refusing only what the rules make impossible; never proposes anything itself and ignores "
-                "betrayals",
+                "refusing only what the rules make impossible; never proposes anything itself, ignores "
+                "betrayals, and tells players its plans when asked",
         holds_grudges=False,
         takes_initiative=False,
+        shares_plans=True,
+        puts_players_first=True,
     ),
 }
 

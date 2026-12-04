@@ -69,6 +69,17 @@ keeps agreements, and remembers who betrayed it.
   until called off (a "take" lapses once the place is ours, or after two years). "Only" spares every other power
   without trusting it. Explicit orders still come first. The reply ends with the orders the goal leads to this turn,
   so the player can correct them. Giving a bot goals doesn't stop it attacking that player; only being told to does.
+- **Goals of its own.** Each bot also picks its own goals: a neighbour to expand against (the weakest one with the
+  most centres next to its units, among powers it has no pact with and wasn't told to leave alone) and up to three
+  centres to go for (unowned ones and that power's, within two moves). It reviews them each spring, keeping its
+  target unless another is clearly better, and replaces a goal in any phase once it's done or no longer fits (the
+  centre is taken, the power is gone, allied or to be left alone). They weigh the planner's choices like a
+  player's goals, but less. For a persona that puts players first (obedient), a player's goals take clear priority:
+  while a player's attack or take goal is active, the bot's own target waits and it only goes for centres that
+  don't compete (unowned ones, or the attacked power's); its own goals come back when the player's end. Players can
+  change them: *"stop attacking Italy"* about its own
+  target means leaving Italy alone; *"forget Venice"* drops Venice and the bot doesn't go back to it unless asked.
+  Only a persona that holds grudges favours powers that attacked it.
 - **Memory.** Each bot keeps a small JSON file per game (`data_dir/<bot>/game-<id>.json`) with agreements, trust,
   conversations and bookkeeping, so it can be stopped and restarted at any time.
 
@@ -217,7 +228,7 @@ The main knobs:
 
   | Preset | Behaviour |
   | --- | --- |
-  | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, orders for its own units (move, hold, move out, support, convoy), goals (attack, leave alone, take, defend), draws. Refuses only what the rules make impossible, and says why. Never proposes anything itself (no openers, nothing new suggested in replies) and ignores betrayals: no accusations, no lost trust, no grudges. |
+  | `obedient` | Agrees to anything a human player asks: peace, alliances (and turns on whoever they name), DMZs (moving out if it's already there), supports, orders for its own units (move, hold, move out, support, convoy), goals (attack, leave alone, take, defend), draws. Refuses only what the rules make impossible, and says why. Never proposes anything itself (no openers, nothing new suggested in replies) and ignores betrayals: no accusations, no lost trust, no grudges. Shares its plans: asked what it will do, about its goals or strategy, it answers from the orders it will really give and lists them under its reply. Puts players first: while a player's attack or take goal is active, its own goals wait. |
 
 Bots only negotiate with human players: they never message other bots and ignore messages from them, so in an
 all-bot game there is no press at all.

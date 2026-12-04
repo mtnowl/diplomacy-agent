@@ -53,7 +53,12 @@ class GameMemory:
     agreements: list[Agreement] = field(default_factory=list)
     trust: dict[str, float] = field(default_factory=dict)        # countryID -> 0..1
     enemies: list[int] = field(default_factory=list)
+    # our own goals (bot.py reviews them): the power we expand against, the centres we go for, when they were last
+    # reviewed, and centres a player told us to forget
     target: int | None = None
+    aims: list[int] = field(default_factory=list)
+    goals_turn: int = -1
+    skip_aims: list[int] = field(default_factory=list)
     conversations: dict[str, list[dict]] = field(default_factory=dict)   # countryID -> [{from, text, turn}]
     seen_message_ids: list[int] = field(default_factory=list)
     message_cursor: int | None = None
@@ -156,7 +161,7 @@ class GameMemory:
             self.enemies.remove(country)
 
     def relations(self, turn: int, phase_key: str) -> Relations:
-        rel = Relations(enemies=set(self.enemies), target=self.target)
+        rel = Relations(enemies=set(self.enemies), target=self.target, aims=set(self.aims))
         for a in self.active(turn, phase_key):
             if a.kind in ("peace", "alliance") and a.country not in self.enemies:
                 rel.peace.add(a.country)
@@ -182,10 +187,8 @@ class GameMemory:
                 elif a.action == "defend":
                     rel.defend.update(a.territories)
         if rel.attack:
-            # being asked to attack someone outweighs a pact with them, and makes them the target
+            # being asked to attack someone outweighs a pact with them
             rel.peace -= rel.attack
             rel.allies -= rel.attack
             rel.spared -= rel.attack
-            if rel.target not in rel.attack:
-                rel.target = min(rel.attack)
         return rel

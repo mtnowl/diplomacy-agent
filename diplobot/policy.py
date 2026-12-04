@@ -15,8 +15,9 @@ of orders it may be given, and the service deletes every other candidate before 
 
 Softer goals choose among the network's samples, as a bonus on each sample's log-probability: a move someone
 promised to support, attacks on a power we were told to attack, moving into (or sitting on) a place we were told to
-take, and moving into an empty place we were told to defend. With any of those in play the network draws more
-samples, more widely, so there is something to choose from.
+take, and moving into an empty place we were told to defend. The bot's own goals (the power it expands against
+and the centres it goes for) get a smaller bonus, so a player's goals outweigh them. With any of those in play the
+network draws more samples, more widely, so there is something to choose from.
 
 There is no fallback: if the service is down, the map isn't Classic, or the network's answer can't be played, this
 raises PolicyError, the bot logs it and submits nothing for that game until the next poll tries again. Which
@@ -55,6 +56,7 @@ class PolicySettings:
     goal_top_p: float = 1.0
     offered_support_bonus: float = 1.0   # log-probability credit per move someone promised to support
     goal_bonus: float = 3.0              # per order that works towards an attack, take or defend goal
+    own_goal_bonus: float = 1.0          # per order that works towards one of the bot's own goals
 
 
 class PolicyClient:
@@ -191,7 +193,13 @@ class PolicyPlanner:
         attacked = {m.parent(x.terr) for x in s.units if not x.retreating and x.country in rel.attack}
         attacked |= {t for t, c in s.sc_owner.items() if c in rel.attack}
         take = {p for p in rel.take if not self._ours_already(p)}
-        soft = bool(offered or attacked or take or defend)
+        # our own goals, where a player's goal doesn't already cover them (and never on spared ground)
+        own = set(rel.aims)
+        if rel.target is not None:
+            own |= {m.parent(x.terr) for x in s.units if not x.retreating and x.country == rel.target}
+            own |= {t for t, c in s.sc_owner.items() if c == rel.target}
+        own = {p for p in own if not self._ours_already(p)} - attacked - take - spared - dmz
+        soft = bool(offered or attacked or take or defend or own)
 
         def bonus(orders: dict[Unit, Order]) -> float:
             b = 0.0
@@ -204,6 +212,8 @@ class PolicyPlanner:
                     b += self.settings.goal_bonus
                 if (o.type in ("Move", "Support move") and to in take) or (o.type != "Move" and here in take):
                     b += self.settings.goal_bonus
+                if o.type in ("Move", "Support move") and to in own:
+                    b += self.settings.own_goal_bonus
                 if (o.type == "Move" and to in defend and s.unit_at(to) is None) or \
                         (o.type == "Support hold" and to in defend):
                     b += self.settings.goal_bonus

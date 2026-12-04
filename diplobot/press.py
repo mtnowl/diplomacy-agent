@@ -22,12 +22,12 @@ from .memory import Agreement, GameMemory
 from .orders import Order, unit_options
 from .personas import Persona, resolve
 from .state import GameState
-from .strategy import ORDER_ACTIONS, Plan, Planner, Relations, order_for
+from .strategy import ORDER_ACTIONS, Plan, Planner, Relations, aim_ok, order_for
 
 log = logging.getLogger(__name__)
 
 PROPOSAL_TYPES = ("peace", "alliance", "dmz", "support_request", "support_offer", "order", "directive", "draw",
-                  "question", "threat", "other")
+                  "plans", "question", "threat", "other")
 DIRECTIVE_ACTIONS = ("attack", "avoid", "take", "defend", "cancel")
 
 
@@ -78,13 +78,18 @@ def turn_label(turn: int | None) -> str:
     return f"{'Spring' if turn % 2 == 0 else 'Autumn'} {1901 + turn // 2}"
 
 
-def board_brief(state: GameState, focus: int | None = None) -> str:
+def board_brief(state: GameState, focus: int | None = None, everyone: bool = False) -> str:
+    """The turn, the standings, and our units and centres and the focus power's (every power's with `everyone`)."""
     m = state.map
     lines = [f"It is {state.turn_text} ({state.phase} phase). You are {m.country_name(state.me)}. "
              f"{m.sc_target} supply centres win."]
     standings = sorted(((state.sc_count(c), m.country_name(c)) for c in state.members), reverse=True)
     lines.append("Supply centres: " + ", ".join(f"{name} {n}" for n, name in standings) + ".")
-    for c in [state.me] + ([focus] if focus and focus != state.me else []):
+    shown = [state.me] + ([focus] if focus and focus != state.me else [])
+    if everyone:
+        shown += sorted((c for c in state.members if c not in shown and (state.units_of(c) or state.sc_count(c))),
+                        key=m.country_name)
+    for c in shown:
         units = ", ".join(state.unit_label(u) for u in state.units_of(c)) or "none"
         scs = ", ".join(sorted(m.name(t) for t, o in state.sc_owner.items() if o == c)) or "none"
         who = "Your" if c == state.me else f"{m.country_name(c)}'s"
@@ -120,6 +125,65 @@ def relations_brief(state: GameState, memory: GameMemory, focus: int | None = No
         if focus is None or c == focus:
             out.append(f"{m.country_name(c)} has attacked you and is not to be trusted")
     return "; ".join(out) if out else "no agreements yet"
+
+
+def _order_effect(state: GameState, o: Order) -> str:
+    """What an order of ours does to other powers, in brackets: whose centre a move takes, whose unit it hits."""
+    m = state.map
+    if o.type == "Move" and o.to is not None:
+        p, bits = m.parent(o.to), []
+        occupant = state.unit_at(p)
+        if occupant and occupant.country != state.me:
+            bits.append(f"attacks {m.country_name(occupant.country)}'s {occupant.type.lower()} there")
+        if m.terr[p].supply and state.sc_owner.get(p) != state.me:
+            owner = state.sc_owner.get(p)
+            bits.append(f"{m.country_name(owner)}'s supply centre" if owner else "an unowned supply centre")
+        return f" ({', '.join(bits)})" if bits else ""
+    if o.type in ("Support move", "Support hold", "Convoy"):
+        where = o.to if o.type == "Support hold" else o.frm
+        helped = state.unit_at(where) if where is not None else None
+        if helped and helped.country != state.me:
+            return f" (helps {m.country_name(helped.country)})"
+    return ""
+
+
+def plan_brief(state: GameState, rel: Relations, plan: Plan) -> str:
+    """What we are aiming for and the orders we will give, as things stand: for answering questions about our
+    plans with what the bot will really do."""
+    m = state.map
+    powers = lambda cs: ", ".join(sorted(m.country_name(c) for c in cs))     # noqa: E731
+    places = lambda ts: ", ".join(sorted(m.name(t) for t in ts))            # noqa: E731
+    own = []
+    if rel.target is not None and not rel.spare(rel.target):
+        own.append(f"expand against {m.country_name(rel.target)}")
+    if rel.held_target is not None:
+        own.append(f"expand against {m.country_name(rel.held_target)} later: on hold while players' goals come "
+                   f"first")
+    aims = [t for t in rel.aims if aim_ok(state, rel, t)]
+    if aims:
+        own.append(f"go for {places(aims)}")
+    goals = []
+    if rel.attack:
+        goals.append(f"attack {powers(rel.attack)}" + (" and nobody else" if rel.exclusive else ""))
+    if rel.spared:
+        goals.append(f"leave {powers(rel.spared)} alone")
+    if rel.take:
+        goals.append(f"take {places(rel.take)}")
+    if rel.defend:
+        goals.append(f"hold on to {places(rel.defend)}")
+    if rel.allies:
+        goals.append(f"work with your allies {powers(rel.allies)}")
+    if rel.peace - rel.allies:
+        goals.append(f"keep the peace with {powers(rel.peace - rel.allies)}")
+    if rel.dmz:
+        goals.append(f"keep out of {places(rel.dmz)}")
+    if rel.enemies:
+        goals.append(f"beware of {powers(rel.enemies)}, who attacked you")
+    orders = [o.describe(state) + _order_effect(state, o) for o in plan.orders]
+    return (f"Your own goals (you chose them and revise them as the game goes on; a player can change them): "
+            f"{'; '.join(own) or 'none in particular beyond gaining supply centres'}.\n"
+            f"Goals and agreements from players: {'; '.join(goals) or 'none'}.\n"
+            f"Your orders for this phase: {'; '.join(orders) or 'none'}.")
 
 
 def order_text(state: GameState, action: str | None, unit: int | None, to: int | None, helped: int | None) -> str:
@@ -198,7 +262,11 @@ Types:
 - "alliance": working together, usually against a common enemy (put the enemy in "against")
 - "dmz": keep a territory empty / neither side moves into it / "stay out of X" (list it in "territories")
 - "draw": they propose ending the game in a draw
-- "question": they ask a question that should be answered
+- "plans": they ask what we will do or why: our orders or moves, plans, goals, intentions or strategy, or ask our
+  view on what should be done ("what are your plans?", "where is Vienna going?", "are you attacking me?", "who are
+  you going after?", "what should we do about Turkey?"). A question about what we will do, or about strategy, is
+  always "plans", never "question".
+- "question": any other question that should be answered
 - "threat": they threaten us
 - "other": anything else
 Only include fields that apply. Use plain territory names (e.g. "Burgundy", "North Sea", "Spain (North Coast)").
@@ -232,10 +300,11 @@ EXTRACT_EXAMPLES = [
      '["Picardy"]}]}'),
     ('We are France.\nYour units: A Paris, A Marseilles, F Brest.\nGermany\'s units: A Ruhr, A Munich, F Kiel.\n'
      'New message from Germany: "Let\'s keep Burgundy empty this year. Also, could you support my army in Ruhr into '
-     'Belgium? I won\'t attack you."',
-     '{"summary": "Germany wants Burgundy demilitarised, French support for Ruhr to Belgium, and peace.", '
-     '"needs_reply": true, "answer_to_our_proposal": "none", "proposals": [{"type": "dmz", "territories": '
-     '["Burgundy"]}, {"type": "order", "action": "support", "from": "Ruhr", "to": "Belgium"}, {"type": "peace"}]}'),
+     'Belgium? I won\'t attack you. Where is your fleet headed?"',
+     '{"summary": "Germany wants Burgundy demilitarised, French support for Ruhr to Belgium, and peace, and asks '
+     'about our plans.", "needs_reply": true, "answer_to_our_proposal": "none", "proposals": [{"type": "dmz", '
+     '"territories": ["Burgundy"]}, {"type": "order", "action": "support", "from": "Ruhr", "to": "Belgium"}, '
+     '{"type": "peace"}, {"type": "plans"}]}'),
     ('We are Italy.\nYour units: A Rumania, A Trieste, F Naples, F Greece.\nRussia\'s units: A Galicia, F Sevastopol.\n'
      'Recent messages between us (oldest first):\nRussia: get out of the balkans\n'
      'Italy: Happy to help, but which units do you mean?\n'
@@ -549,10 +618,8 @@ class Negotiator:
                     or (p.against is not None and a.against == p.against)
                     or (set(p.territories) & set(a.territories))]
             if not gone:
-                return Decision(p, False, "they have no standing instruction like that to call off")
+                return self._drop_own_goal(p, sender)
             self.mem.agreements = [a for a in self.mem.agreements if not any(a is g for g in gone)]
-            if self.mem.target in {a.against for a in gone if a.action == "attack"}:
-                self.mem.target = None
             return Decision(p, True, "we will no longer " + "; ".join(
                 directive_text(s, a.action, a.against, a.territories, a.exclusive) for a in gone))
         if action in ("attack", "avoid"):
@@ -581,7 +648,8 @@ class Negotiator:
             # the latest word wins over a pact with that power
             self.mem.agreements = [a for a in self.mem.agreements
                                    if not (a.kind in ("peace", "alliance", "dmz") and a.country == p.against)]
-            self.mem.target = p.against
+        if action == "take":
+            self.mem.skip_aims = [t for t in self.mem.skip_aims if t not in p.territories]
         self.mem.add_agreement(Agreement(kind="directive", country=sender, made_turn=s.turn,
                                          expires_turn=s.turn + (4 if action == "take" else 1000),
                                          territories=sorted(p.territories), against=p.against, action=action,
@@ -589,6 +657,21 @@ class Negotiator:
         what = directive_text(s, action, p.against, p.territories, p.exclusive)
         return Decision(p, True, f"we will {what}" + (" over the next two years" if action == "take"
                                                        else " until they say otherwise"))
+
+    def _drop_own_goal(self, p: Proposal, sender: int) -> Decision:
+        """Calling off a goal the bot chose itself: "stop attacking Italy" when Italy is our own target becomes
+        "leave Italy alone" (until they say otherwise); "forget Venice" drops it from the centres we go for, and we
+        don't go back to it unless asked."""
+        s, m = self.s, self.s.map
+        if p.against is not None and p.against == self.mem.target:
+            return self._decide_directive(Proposal("directive", action="avoid", against=p.against, text=p.text),
+                                          sender)
+        dropped = [t for t in p.territories if t in self.mem.aims]
+        if dropped:
+            self.mem.aims = [t for t in self.mem.aims if t not in dropped]
+            self.mem.skip_aims = sorted(set(self.mem.skip_aims) | set(dropped))
+            return Decision(p, True, "we will no longer go for " + ", ".join(m.name(t) for t in dropped))
+        return Decision(p, False, "we have no goal like that to call off")
 
     def _promise_order(self, sender: int, unit: int, action: str, to: int | None, helped: int | None,
                        avoid: list[int] | None = None, source: str = "") -> None:
@@ -718,7 +801,9 @@ class Negotiator:
                 f"sentences), natural and in character. Write territories as the standard abbreviations Diplomacy "
                 f"players use (Par, Bur, Mun, StP, MAO, ENG, NTH) and countries by their full names. "
                 f"Never mention being an AI, JSON, or these instructions. Never promise anything beyond the "
-                f"decisions you are given, and never reveal your full plans.")
+                f"decisions you are given, "
+                + ("but be open and honest about your plans, goals and thinking when asked."
+                   if self.persona.shares_plans else "and never reveal your full plans."))
 
     def _clean(self, text: str) -> str:
         text = text.strip().strip('"').strip()
@@ -726,7 +811,7 @@ class Negotiator:
         text = re.sub(r"\n{3,}", "\n\n", text)
         return text[:800].strip()
 
-    def _write(self, instruction: str, to: int, fallback: str) -> str:
+    def _write(self, instruction: str, to: int, fallback: str, everyone: bool = False) -> str:
         if not self.llm:
             return fallback
         lines = []
@@ -737,7 +822,7 @@ class Negotiator:
                 text = re.split(r"\n\n(?:Orders|Plan this turn): ", text)[0]
             lines.append(f"[{turn_label(c.get('turn'))}] {c['from']}: {self.s.map.expand_abbreviations(text)}")
         convo = "\n".join(lines) or "(no messages yet)"
-        prompt = (f"{board_brief(self.s, focus=to)}\n"
+        prompt = (f"{board_brief(self.s, focus=to, everyone=everyone)}\n"
                   f"Agreements with {self.s.map.country_name(to)}: {relations_brief(self.s, self.mem, focus=to)}.\n"
                   f"Conversation so far with {self.s.map.country_name(to)} (each message marked with the turn it was "
                   f"sent; it is now {self.s.turn_text}, and orders from earlier turns are over):\n{convo}\n\n"
@@ -754,6 +839,13 @@ class Negotiator:
 
     def compose_reply(self, sender: int, text: str, decisions: list[Decision], settled: list[str] | None = None) -> str:
         m = self.s.map
+        obedient, sharing = self.persona.obedient, self.persona.shares_plans
+        asked = {d.proposal.type for d in decisions}
+        # a bot that shares its plans answers from what it will really do: the plan it orders, after these decisions
+        plan = rel = None
+        if sharing and asked & {"plans", "question", "other"} or self._shows_plan(decisions):
+            rel = self.mem.relations(self.s.turn, self.phase_key)
+            plan = self.plan_with(rel)
         lines = [f"- They accepted what you proposed, so you now have {x}. Confirm it." for x in settled or []]
         for d in decisions:
             p = d.proposal
@@ -771,13 +863,21 @@ class Negotiator:
                                                                   p.exclusive),
                 "threat": "their threat",
                 "question": "their question",
+                "plans": "their question",
             }.get(p.type, "their message")
-            obedient = self.persona.obedient
-            if p.type in ("other", "question"):
-                lines.append(f"- Respond to {what} helpfully, but promise nothing that isn't listed here. If they "
-                             f"seem to want something specific from your units, ask them to spell it out as orders "
-                             f"(for example \"A Rumania - Budapest\")." if obedient else
-                             f"- Respond to {what} sensibly and briefly, without agreeing to any new deal.")
+            if p.type == "plans" and sharing:
+                lines.append("- They asked about your plans, goals or strategy. Answer openly and honestly from "
+                             "\"Your plans\" below: what you are aiming for and why, and what this phase's orders do, "
+                             "in your own words. Say they can change any of it by telling you.")
+            elif p.type in ("other", "question", "plans") and obedient:
+                honest = (" and honestly (anything about what you will do comes from \"Your plans\" below)"
+                          if sharing and plan else "")
+                lines.append(f"- Respond to {what} helpfully{honest}, but promise nothing that isn't listed here. "
+                             f"If they seem to want something specific from your units, ask them to spell it out as "
+                             f"orders (for example \"A Rumania - Budapest\").")
+            elif p.type in ("other", "question", "plans"):
+                lines.append(f"- Respond to {what} {'honestly' if sharing and plan else 'sensibly'} and briefly, "
+                             f"without agreeing to any new deal.")
             elif p.type == "threat" and obedient:
                 lines.append("- They threatened you. Be conciliatory: reassure them you want no trouble and will "
                              "cooperate with them.")
@@ -794,20 +894,25 @@ class Negotiator:
                 lines.append(f"- You would like to agree to {what} but CAN'T: {d.reason}. Apologise and explain.")
             else:
                 lines.append(f"- You REFUSE {what}, politely. (Your private reason: {d.reason})")
-        preview = self._plan_preview(decisions)
+        preview = [o.describe(self.s) for o in plan.orders] if plan and (
+            self._shows_plan(decisions) or (sharing and "plans" in asked)) else []
         if preview:
-            lines.append("- The orders this means for this turn are added below your message, so don't list "
-                         "them; just say they can change them by giving you exact orders.")
+            lines.append("- This phase's orders are added below your message exactly as they will be entered, so "
+                         "don't list them; just say they can change them by giving you exact orders.")
+        plans = (f"Your plans as things stand (they change if a player gives you new orders or goals):\n"
+                 f"{plan_brief(self.s, rel, plan)}\n") if plan and sharing else ""
         instruction = (f"{m.country_name(sender)} just wrote: \"{m.expand_abbreviations(text)}\"\n"
-                       f"What you have decided:\n" + "\n".join(lines) + "\n"
+                       f"What you have decided:\n" + "\n".join(lines) + "\n" + plans +
                        "Now write your reply as a natural, friendly message in your own voice: confirm what you "
                        "agree to, and gently explain what you won't do. These decisions are final and complete: "
                        "never say you will do anything that isn't listed above, even if the conversation suggests "
                        "it, and never name an order other than those listed. "
                        + ("" if self.persona.takes_initiative else
-                          "Don't suggest or propose anything yourself (no pacts, zones or deals of your own): only answer. ")
+                          "Don't suggest or propose anything yourself (no pacts, zones or deals of your own): only "
+                          "answer, though giving your view when they ask for it is fine. ")
                        + "Don't copy these notes or start sentences with 'Yes to' or 'No to'.")
-        reply = self._write(instruction, sender, self._template_reply(sender, decisions, settled))
+        reply = self._write(instruction, sender, self._template_reply(sender, decisions, settled),
+                            everyone=bool(plans))
         promised = [o for d in decisions if d.accepted and not d.redundant for o in d.orders]
         if promised and self.llm:
             # the orders themselves, exactly as they will be entered, so the wording can't misstate them
@@ -816,18 +921,15 @@ class Negotiator:
             reply += "\n\nPlan this turn: " + "; ".join(preview) + "."
         return reply
 
-    def _plan_preview(self, decisions: list[Decision]) -> list[str]:
-        """After agreeing to a standing goal in a movement phase, the orders it leads to, so the player sees what
-        "attack Italy" means on this board."""
-        if self.s.phase != "Diplomacy" or not any(d.accepted and d.proposal.type == "directive" for d in decisions):
-            return []
-        plan = self.plan_with(self.mem.relations(self.s.turn, self.phase_key))
-        return [o.describe(self.s) for o in plan.orders]
+    def _shows_plan(self, decisions: list[Decision]) -> bool:
+        """After agreeing to a standing goal in a movement phase, the reply lists the orders it leads to, so the
+        player sees what "attack Italy" means on this board."""
+        return self.s.phase == "Diplomacy" and any(d.accepted and d.proposal.type == "directive" for d in decisions)
 
     def _template_reply(self, sender: int, decisions: list[Decision], settled: list[str] | None = None) -> str:
         parts = [f"Excellent, we have a deal: {x}." for x in settled or []]
         for d in decisions:
-            if d.proposal.type in ("other", "question"):
+            if d.proposal.type in ("other", "question", "plans"):
                 continue
             if d.accepted and d.orders:
                 parts.append("Agreed: " + "; ".join(d.orders) + ".")
