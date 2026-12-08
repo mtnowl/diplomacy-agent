@@ -1,6 +1,6 @@
 # The policy service (compose.yml's `policy`): Meta's no-press Diplodocus policy network on CPU, behind
 # policy/server.py. Built from facebookresearch/diplomacy_cicero, but only the parts the policy network needs: the
-# dipcc engine, the model code and three checkpoints (about 300 MB). No ParlAI, no dialogue models, no GPU.
+# dipcc engine, the model code and two checkpoints (about 250 MB). No ParlAI, no dialogue models, no GPU.
 #
 # The model files are licensed CC-BY-NC 4.0 (non-commercial use), separately from the code (MIT); see
 # https://github.com/facebookresearch/diplomacy_cicero#license-for-model-weights.

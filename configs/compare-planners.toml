@@ -1,5 +1,5 @@
-# One bot on the policy network against six on the heuristic planner, in no-press games (the README's strength
-# test). Layer it over the main settings:
+# One bot on the policy network against six on the heuristic planner, in no-press games (the strength test in
+# docs/how-it-works.md). Layer it over the main settings:
 #
 #   python -m diplobot local setup -c diplobot.toml -c configs/compare-planners.toml
 #   python -m diplobot local create-game -c diplobot.toml -c configs/compare-planners.toml --press NoPress --phase-minutes 60
