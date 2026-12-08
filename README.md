@@ -149,9 +149,10 @@ Python 3.11+. The bots need only `requests`; the policy service has its own imag
 
 ## Credits and licensing
 
-diplobot's own code is released under the [MIT License](LICENSE).
+Copyright © 2026 mtnowl. All rights reserved. The code is published to be read; no license is granted to copy or
+reuse it.
 
-It builds on:
+diplobot builds on:
 
 - **[diplomacy_cicero](https://github.com/facebookresearch/diplomacy_cicero)** (Meta AI): the Diplodocus policy
   network, its model code and the dipcc engine. The code is MIT-licensed; the **model weights are licensed
